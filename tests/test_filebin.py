@@ -23,7 +23,24 @@ from filebin import (
     unpack_to_bytes_map,
 )
 from filebin.policy import ContextualBanditPolicy, extract_batch_features, order_files_for_union_pool, shannon_entropy
-from filebin.unwrap import WRAP_PDF_FLATE, WRAP_PNG_IDAT, WRAP_ZIP_CONTAINER
+from filebin.unwrap import WRAP_BINARY_BCJ, WRAP_PDF_FLATE, WRAP_PNG_IDAT, WRAP_ZIP_CONTAINER
+
+
+def _make_synthetic_pe(code_bytes: bytes) -> bytes:
+    """Build a minimal valid PE header with 1 executable .text section."""
+    dos = bytearray(64)
+    dos[0:2] = b"MZ"
+    struct.pack_into("<I", dos, 0x3C, 64)
+    pe = bytearray(24 + 40)
+    pe[0:4] = b"PE\x00\x00"
+    struct.pack_into("<H", pe, 6, 1)    # NumberOfSections = 1
+    struct.pack_into("<H", pe, 20, 0)   # SizeOfOptionalHeader = 0
+    sec_off = 24
+    pe[sec_off : sec_off + 8] = b".text\x00\x00\x00"
+    code_ptr = 64 + len(pe)
+    struct.pack_into("<II", pe, sec_off + 16, len(code_bytes), code_ptr)
+    struct.pack_into("<I", pe, sec_off + 36, 0x60000020)  # CNT_CODE | MEM_EXECUTE | MEM_READ
+    return bytes(dos) + bytes(pe) + code_bytes
 
 
 def _make_synthetic_pdf(stream_payload: bytes, title: bytes) -> bytes:
@@ -313,6 +330,42 @@ class TestFileBin(unittest.TestCase):
             out_dir = root / "out"
             unpack_archive(arc, out_dir, verify=True)
             self.assertEqual((out_dir / "folder/f0.txt").read_bytes(), (src / "f0.txt").read_bytes())
+
+    def test_pe_binary_bcj_dissector_and_virtual_drive(self) -> None:
+        # Build two PE binaries with E8 CALL instructions to the same target address
+        # at shifted code offsets so raw bytes differ, but BCJ-normalized bytes match!
+        code1 = bytearray()
+        code2 = bytearray(b"\x90" * 16)  # shifted by +16 bytes
+        target_addr = 0x2000
+        for i in range(40):
+            pos1 = len(code1)
+            code1.append(0xE8)
+            code1.extend(struct.pack("<i", target_addr - (pos1 + 5)))
+            code1.extend(b"\x48\x83\xC4\x28")  # add rsp, 0x28
+
+            pos2 = len(code2)
+            code2.append(0xE8)
+            code2.extend(struct.pack("<i", target_addr - (pos2 + 5)))
+            code2.extend(b"\x48\x83\xC4\x28")
+
+        exe1 = _make_synthetic_pe(bytes(code1))
+        exe2 = _make_synthetic_pe(bytes(code2))
+
+        res_raw = pack_bytes_map([("a.exe", exe1), ("b.exe", exe2)], smart_unwrap=False)
+        res_bcj = pack_bytes_map([("a.exe", exe1), ("b.exe", exe2)], smart_unwrap=True)
+        self.assertEqual(res_bcj.recipes[0].wrap_mode, WRAP_BINARY_BCJ)
+        self.assertEqual(res_bcj.recipes[1].wrap_mode, WRAP_BINARY_BCJ)
+        self.assertGreater(res_bcj.stats.dedup_saved_bytes, res_raw.stats.dedup_saved_bytes)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            drv = VirtualDrive(Path(tmpdir) / "exe_drive")
+            drv.add_bytes("a.exe", exe1)
+            drv.add_bytes("b.exe", exe2)
+            self.assertEqual(drv.read("a.exe"), exe1)
+            self.assertEqual(drv.read("b.exe"), exe2)
+            drv.delete("a.exe")
+            drv.gc()
+            self.assertEqual(drv.read("b.exe"), exe2)
 
 
 if __name__ == "__main__":

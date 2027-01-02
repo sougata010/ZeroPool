@@ -23,6 +23,7 @@ WRAP_RAW = 0
 WRAP_PDF_FLATE = 1
 WRAP_ZIP_CONTAINER = 2
 WRAP_PNG_IDAT = 3
+WRAP_BINARY_BCJ = 4
 
 _PDF_STREAM_RE = re.compile(rb"stream\r?\n(.*?)\r?\nendstream", re.DOTALL)
 
@@ -297,15 +298,150 @@ def rewrap_png(exposed_bytes: bytes, wrap_meta: bytes) -> bytes:
     return bytes(out)
 
 
+# ---------------------------------------------------------------------------
+# PE / ELF Executable Instruction-Section Dissector & x86/x64 BCJ Filter
+# ---------------------------------------------------------------------------
+
+def _bcj_x86_transform(buf: bytes, encode: bool) -> bytes:
+    """Bijective x86/x64 Branch/Call/Jump (E8/E9 rel32 <-> abs32) filter."""
+    n = len(buf)
+    if n < 5:
+        return buf
+    out = bytearray(buf)
+    pos = 0
+    limit = n - 4
+    while pos < limit:
+        op = out[pos]
+        if op == 0xE8 or op == 0xE9:
+            val = struct.unpack_from("<I", out, pos + 1)[0]
+            if encode:
+                # Filter only near relative offsets (high byte 0x00 or 0xFF)
+                msb = (val >> 24) & 0xFF
+                if msb == 0x00 or msb == 0xFF:
+                    abs_val = (val + pos + 5) & 0xFFFFFFFF
+                    # Ensure reversible high-byte tag
+                    new_msb = (abs_val >> 24) & 0xFF
+                    if new_msb == 0x00 or new_msb == 0xFF:
+                        struct.pack_into("<I", out, pos + 1, abs_val)
+                        pos += 5
+                        continue
+            else:
+                msb = (val >> 24) & 0xFF
+                if msb == 0x00 or msb == 0xFF:
+                    rel_val = (val - pos - 5) & 0xFFFFFFFF
+                    old_msb = (rel_val >> 24) & 0xFF
+                    if old_msb == 0x00 or old_msb == 0xFF:
+                        struct.pack_into("<I", out, pos + 1, rel_val)
+                        pos += 5
+                        continue
+        pos += 1
+    return bytes(out)
+
+
+def _find_pe_code_ranges(data: bytes) -> List[Tuple[int, int]]:
+    """Return [(file_offset, size)] of executable code sections in a PE (.exe/.dll)."""
+    if len(data) < 64 or data[:2] != b"MZ":
+        return []
+    e_lfanew = struct.unpack_from("<I", data, 0x3C)[0]
+    if e_lfanew + 24 > len(data) or data[e_lfanew : e_lfanew + 4] != b"PE\x00\x00":
+        return []
+    num_sections = struct.unpack_from("<H", data, e_lfanew + 6)[0]
+    opt_hdr_size = struct.unpack_from("<H", data, e_lfanew + 20)[0]
+    sec_table_off = e_lfanew + 24 + opt_hdr_size
+    if sec_table_off + num_sections * 40 > len(data):
+        return []
+
+    ranges: List[Tuple[int, int]] = []
+    for i in range(num_sections):
+        off = sec_table_off + i * 40
+        raw_size, raw_ptr, _, _, _, _, characteristics = struct.unpack_from("<IIIIHHI", data, off + 16)
+        # IMAGE_SCN_CNT_CODE (0x20) or IMAGE_SCN_MEM_EXECUTE (0x20000000)
+        if (characteristics & 0x20000020) and raw_size >= 64 and raw_ptr + raw_size <= len(data):
+            ranges.append((raw_ptr, raw_size))
+    ranges.sort()
+    return ranges
+
+
+def _find_elf_code_ranges(data: bytes) -> List[Tuple[int, int]]:
+    """Return [(file_offset, size)] of executable sections in an ELF binary."""
+    if len(data) < 64 or data[:4] != b"\x7fELF":
+        return []
+    ei_class = data[4]  # 1=32-bit, 2=64-bit
+    ei_data = data[5]   # 1=little-endian
+    if ei_data != 1:
+        return []
+    ranges: List[Tuple[int, int]] = []
+    if ei_class == 2 and len(data) >= 64:
+        e_shoff = struct.unpack_from("<Q", data, 40)[0]
+        e_shentsize, e_shnum = struct.unpack_from("<HH", data, 58)
+        if e_shoff and e_shentsize >= 64 and e_shoff + e_shentsize * e_shnum <= len(data):
+            for i in range(e_shnum):
+                off = e_shoff + i * e_shentsize
+                sh_flags = struct.unpack_from("<Q", data, off + 8)[0]
+                sh_offset, sh_size = struct.unpack_from("<QQ", data, off + 24)
+                if (sh_flags & 0x4) and sh_size >= 64 and sh_offset + sh_size <= len(data):
+                    ranges.append((sh_offset, sh_size))
+    elif ei_class == 1 and len(data) >= 52:
+        e_shoff = struct.unpack_from("<I", data, 32)[0]
+        e_shentsize, e_shnum = struct.unpack_from("<HH", data, 46)
+        if e_shoff and e_shentsize >= 40 and e_shoff + e_shentsize * e_shnum <= len(data):
+            for i in range(e_shnum):
+                off = e_shoff + i * e_shentsize
+                sh_flags = struct.unpack_from("<I", data, off + 8)[0]
+                sh_offset, sh_size = struct.unpack_from("<II", data, off + 16)
+                if (sh_flags & 0x4) and sh_size >= 64 and sh_offset + sh_size <= len(data):
+                    ranges.append((sh_offset, sh_size))
+    ranges.sort()
+    return ranges
+
+
+def unwrap_binary_bcj(data: bytes) -> Tuple[int, bytes, bytes]:
+    """Dissect PE/ELF executable code sections and apply reversible x86 BCJ filter."""
+    ranges = _find_pe_code_ranges(data) if data.startswith(b"MZ") else _find_elf_code_ranges(data)
+    if not ranges:
+        return WRAP_RAW, data, b""
+
+    out = bytearray(data)
+    valid_ranges: List[Tuple[int, int]] = []
+    for start, length in ranges:
+        encoded = _bcj_x86_transform(bytes(out[start : start + length]), encode=True)
+        # Verify exact bijectivity before accepting
+        if _bcj_x86_transform(encoded, encode=False) == bytes(out[start : start + length]):
+            out[start : start + length] = encoded
+            valid_ranges.append((start, length))
+
+    if not valid_ranges:
+        return WRAP_RAW, data, b""
+
+    meta = bytearray(struct.pack("<I", len(valid_ranges)))
+    for start, length in valid_ranges:
+        meta.extend(struct.pack("<QQ", start, length))
+    return WRAP_BINARY_BCJ, bytes(out), bytes(meta)
+
+
+def rewrap_binary_bcj(exposed_bytes: bytes, wrap_meta: bytes) -> bytes:
+    """Reverse x86 BCJ filter on executable code sections to restore exact original binary."""
+    count = struct.unpack_from("<I", wrap_meta, 0)[0]
+    out = bytearray(exposed_bytes)
+    pos = 4
+    for _ in range(count):
+        start, length = struct.unpack_from("<QQ", wrap_meta, pos)
+        pos += 16
+        out[start : start + length] = _bcj_x86_transform(bytes(out[start : start + length]), encode=False)
+    return bytes(out)
+
+
 def unwrap_by_content(name: str, data: bytes) -> Tuple[int, bytes, bytes]:
-    """Automatically unwrap supported formats (PDF, ZIP/DOCX/XLSX, PNG) if bit-exact."""
+    """Automatically unwrap supported formats (PDF, ZIP/DOCX/XLSX, PNG, PE/ELF) if bit-exact."""
     lower = name.lower()
     if data.startswith(b"%PDF-") or lower.endswith(".pdf"):
         return unwrap_pdf(data)
-    if data.startswith(b"PK\x03\x04") or lower.endswith((".docx", ".xlsx", ".pptx", ".odt", ".zip", ".apk")):
+    if data.startswith(b"PK\x03\x04") or lower.endswith((".docx", ".xlsx", ".pptx", ".odt", ".zip", ".apk", ".jar")):
         return unwrap_zip_container(data)
     if data.startswith(b"\x89PNG\r\n\x1a\n") or lower.endswith(".png"):
         return unwrap_png(data)
+    if data.startswith((b"MZ", b"\x7fELF")) or lower.endswith((".exe", ".dll", ".so")):
+        return unwrap_binary_bcj(data)
     return WRAP_RAW, data, b""
 
 
@@ -319,4 +455,6 @@ def rewrap_by_mode(wrap_mode: int, exposed_bytes: bytes, wrap_meta: bytes) -> by
         return rewrap_zip_container(exposed_bytes, wrap_meta)
     if wrap_mode == WRAP_PNG_IDAT:
         return rewrap_png(exposed_bytes, wrap_meta)
+    if wrap_mode == WRAP_BINARY_BCJ:
+        return rewrap_binary_bcj(exposed_bytes, wrap_meta)
     raise ValueError(f"unsupported wrap_mode: {wrap_mode}")

@@ -1,0 +1,11 @@
+[package]
+name = "filebin_core"
+version = "0.2.0"
+edition = "2021"
+description = "Offline native Rust engine for File-Bin Inclusion-Exclusion Union Pool & MMU VirtualDrive"
+
+[lib]
+name = "filebin_core"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]

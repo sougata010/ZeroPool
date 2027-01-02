@@ -21,13 +21,15 @@ from .engine import (
     unpack_to_bytes_map,
 )
 from .policy import ContextualBanditPolicy
-from .unwrap import WRAP_PDF_FLATE, WRAP_PNG_IDAT, WRAP_RAW, WRAP_ZIP_CONTAINER
+from .server import run_server
+from .unwrap import WRAP_BINARY_BCJ, WRAP_PDF_FLATE, WRAP_PNG_IDAT, WRAP_RAW, WRAP_ZIP_CONTAINER
 
 _WRAP_LABELS = {
     WRAP_RAW: "raw",
     WRAP_PDF_FLATE: "pdf-unwrapped",
     WRAP_ZIP_CONTAINER: "zip/docx-unwrapped",
     WRAP_PNG_IDAT: "png-unwrapped",
+    WRAP_BINARY_BCJ: "pe/elf-bcj",
 }
 
 
@@ -156,6 +158,11 @@ def build_parser() -> argparse.ArgumentParser:
     d_stats = drive_sub.add_parser("stats", help="Show Virtual Drive storage stats")
     d_stats.add_argument("drive_dir", help="Virtual Drive directory")
 
+    p_serve = sub.add_parser("serve", help="Start local HTTP API bridge for the React Native Drive UI")
+    p_serve.add_argument("drive_dir", help="Virtual Drive directory")
+    p_serve.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
+    p_serve.add_argument("--port", type=int, default=8787, help="Bind port (default: 8787)")
+
     return parser
 
 
@@ -277,5 +284,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"  Reclaimable (GC)   : {st.reclaimable_bytes} B")
             print(f"  Net space savings  : {st.savings_pct:.2f}%")
             return 0
+
+    if args.command == "serve":
+        run_server(args.drive_dir, host=args.host, port=args.port)
+        return 0
 
     return 1

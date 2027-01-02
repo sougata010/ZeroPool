@@ -1,0 +1,13 @@
+{
+  "expo": {
+    "name": "ZeroPool",
+    "slug": "zeropool-drive",
+    "version": "0.3.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "dark",
+    "android": {
+      "package": "com.filebin.drive",
+      "minSdkVersion": 24
+    }
+  }
+}
