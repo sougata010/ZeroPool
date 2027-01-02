@@ -36,6 +36,13 @@ pub fn lzma_compress_bytes(data: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+pub fn lzma_decompress_bytes(data: &[u8]) -> Option<Vec<u8>> {
+    let mut reader = std::io::BufReader::new(data);
+    let mut out = Vec::new();
+    lzma_rs::lzma_decompress(&mut reader, &mut out).ok()?;
+    Some(out)
+}
+
 fn raw_deflate_decompress(data: &[u8]) -> Option<Vec<u8>> {
     let mut dec = DeflateDecoder::new(data);
     let mut out = Vec::new();

@@ -8,6 +8,9 @@
     "android": {
       "package": "com.filebin.drive",
       "minSdkVersion": 24
-    }
+    },
+    "plugins": [
+      "expo-font"
+    ]
   }
 }

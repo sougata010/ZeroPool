@@ -5,7 +5,7 @@ export interface FileBinNativeInterface {
   openStoragePermissionSettings(): Promise<boolean>;
   listDirectoryJson(dirPath: string): Promise<string>;
   estimateFolderJson(folderPath: string): Promise<string>;
-  addFolderJson(folderPath: string): Promise<string>;
+  addFolderJson(folderPath: string, universal: boolean): Promise<string>;
   listFilesJson(): Promise<string>;
   readFileBase64(name: string): Promise<string>;
   modifyFileBase64(name: string, base64Data: string): Promise<string>;

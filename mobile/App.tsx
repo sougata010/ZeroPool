@@ -1,7 +1,7 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Alert,
-  Animated,
+  Dimensions,
   FlatList,
   Image,
   Modal,
@@ -16,6 +16,7 @@ import {
   View,
 } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
+import { MaterialIcons } from '@expo/vector-icons';
 import {
   DirectoryListing,
   DriveClient,
@@ -29,41 +30,26 @@ import { ScanningOverlay } from './src/components/ScanningOverlay';
 import { StrategySearchModal } from './src/components/StrategySearchModal';
 
 const client = new DriveClient();
+const screenWidth = Dimensions.get('window').width;
 
-type TabMode = 'vault' | 'browse' | 'settings';
+type TabMode = 'drive' | 'browse' | 'settings';
 type EngineMode = 'auto' | 'zero_decode' | 'solid_lzma';
-type CategoryFilter = 'all' | 'docs' | 'images' | 'binaries' | 'text';
 
-const CATEGORY_CHIPS: Array<{ key: CategoryFilter; label: string }> = [
-  { key: 'all', label: 'All' },
-  { key: 'docs', label: 'Docs & PDF' },
-  { key: 'images', label: 'Images' },
-  { key: 'binaries', label: 'Apps & Bin' },
-  { key: 'text', label: 'Text' },
-];
-
-function getExtBadge(name: string): { tag: string; bg: string; fg: string } {
+function getDriveIcon(name: string): { icon: keyof typeof MaterialIcons.glyphMap; color: string } {
   const lower = name.toLowerCase();
-  if (lower.endsWith('.pdf')) return { tag: 'PDF', bg: '#FEE2E2', fg: '#B91C1C' };
-  if (lower.endsWith('.doc') || lower.endsWith('.docx')) return { tag: 'DOC', bg: '#DBEAFE', fg: '#1D4ED8' };
-  if (lower.match(/\.(png|jpg|jpeg|webp|bmp)$/)) return { tag: 'IMG', bg: '#DCFCE7', fg: '#15803D' };
-  if (lower.match(/\.(exe|dll|so|apk)$/)) return { tag: 'BIN', bg: '#FEF3C7', fg: '#B45309' };
-  return { tag: 'TXT', bg: '#F3F4F6', fg: '#4B5563' };
-}
-
-function matchesCategory(name: string, cat: CategoryFilter): boolean {
-  if (cat === 'all') return true;
-  const lower = name.toLowerCase();
-  if (cat === 'docs') return /\.(pdf|doc|docx|xlsx|pptx|odt)$/.test(lower);
-  if (cat === 'images') return /\.(png|jpg|jpeg|webp|bmp|gif)$/.test(lower);
-  if (cat === 'binaries') return /\.(exe|dll|so|apk|bin)$/.test(lower);
-  return /\.(txt|md|json|csv|xml|py|ts|js|log)$/.test(lower);
+  if (lower.endsWith('.pdf')) return { icon: 'picture-as-pdf', color: '#ea4335' };
+  if (lower.endsWith('.doc') || lower.endsWith('.docx')) return { icon: 'description', color: '#4285f4' };
+  if (lower.endsWith('.xls') || lower.endsWith('.xlsx') || lower.endsWith('.csv'))
+    return { icon: 'table-chart', color: '#34a853' };
+  if (lower.match(/\.(png|jpg|jpeg|webp|bmp|gif)$/)) return { icon: 'image', color: '#4285f4' };
+  if (lower.match(/\.(exe|dll|so|apk)$/)) return { icon: 'android', color: '#fbbc04' };
+  return { icon: 'insert-drive-file', color: '#5f6368' };
 }
 
 export default function App() {
-  const [tab, setTab] = useState<TabMode>('vault');
+  const [tab, setTab] = useState<TabMode>('drive');
+  const [isGridView, setIsGridView] = useState(false);
   const [engineMode, setEngineMode] = useState<EngineMode>('auto');
-  const [category, setCategory] = useState<CategoryFilter>('all');
   const [stats, setStats] = useState<DriveStats | null>(null);
   const [files, setFiles] = useState<DriveFileItem[]>([]);
   const [nativeNote, setNativeNote] = useState<string | null>(null);
@@ -79,8 +65,6 @@ export default function App() {
   const [selectedFile, setSelectedFile] = useState<DriveFileItem | null>(null);
   const [previewItem, setPreviewItem] = useState<{ name: string; text: string; size: number } | null>(null);
   const [editText, setEditText] = useState('');
-
-  const barAnim = useRef(new Animated.Value(0)).current;
 
   const requestRuntimePermissions = useCallback(async () => {
     if (Platform.OS !== 'android') return;
@@ -109,15 +93,10 @@ export default function App() {
       const [st, list] = await Promise.all([client.getStats(), client.listFiles()]);
       setStats(st);
       setFiles(list);
-      Animated.timing(barAnim, {
-        toValue: Math.max(0, Math.min(100, st.savings_pct)),
-        duration: 450,
-        useNativeDriver: false,
-      }).start();
     } catch {
-      // Empty initial vault
+      // Empty initial drive
     }
-  }, [barAnim]);
+  }, []);
 
   const loadFolder = useCallback(async (dirPath = '') => {
     try {
@@ -142,18 +121,15 @@ export default function App() {
 
   const filteredFiles = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return files.filter((f) => {
-      if (!matchesCategory(f.name, category)) return false;
-      if (q && !f.name.toLowerCase().includes(q)) return false;
-      return true;
-    });
-  }, [files, category, query]);
+    if (!q) return files;
+    return files.filter((f) => f.name.toLowerCase().includes(q));
+  }, [files, query]);
 
   const handleScanFolder = async (targetPath: string) => {
     if (!hasStoragePerm) {
       Alert.alert(
         'Allow Storage Access',
-        'ZeroPool needs storage access to scan folders on your phone.',
+        'ZeroPool needs storage permission to scan folders on your device.',
         [
           { text: 'Cancel', style: 'cancel' },
           {
@@ -167,21 +143,10 @@ export default function App() {
       );
       return;
     }
-    setScanTitle('Searching Optimal Strategy');
+    setScanTitle('Scanning Folder');
     setScanning(true);
     try {
       const res = await client.optimizeFolder(targetPath);
-      if (engineMode === 'zero_decode') {
-        const zd = res.strategies.filter((s) => s.name.startsWith('zero_decode'));
-        const bestZd = zd[0] ?? res.strategies[0];
-        if (bestZd) {
-          res.optimal_strategy = bestZd.name;
-          res.optimal_bytes = bestZd.archive_bytes;
-          res.optimal_saved_bytes = bestZd.saved_bytes;
-          res.optimal_savings_pct = bestZd.savings_pct;
-          res.strategies = res.strategies.map((s) => ({ ...s, is_optimal: s.name === bestZd.name }));
-        }
-      }
       setEstimateResult(res);
       setEstimateOpen(true);
     } catch (e: unknown) {
@@ -191,18 +156,26 @@ export default function App() {
     }
   };
 
-  const handleMergeFolder = async (universal: boolean) => {
-    if (!listing) return;
+  const handleMergeFolder = () => {
+    const targetFolder = listing?.current || rootStorage;
     setEstimateOpen(false);
-    setScanTitle('Merging into ZeroPool');
-    setScanning(true);
-    try {
-      await client.addFolder(listing.current, universal);
-      await refreshVault();
-      setTab('vault');
-    } finally {
-      setScanning(false);
-    }
+    setTimeout(async () => {
+      setScanTitle('Saving into ZeroPool');
+      setScanning(true);
+      try {
+        const res = await client.addFolder(targetFolder, true);
+        await refreshVault();
+        setTab('drive');
+        Alert.alert(
+          'Saved to ZeroPool',
+          `Added ${res.added} file(s). Space saved: ${res.savings_pct.toFixed(1)}%`
+        );
+      } catch (e: unknown) {
+        Alert.alert('Save Failed', e instanceof Error ? e.message : 'Unable to save folder');
+      } finally {
+        setScanning(false);
+      }
+    }, 200);
   };
 
   const handleOpenFile = async (name: string) => {
@@ -224,6 +197,8 @@ export default function App() {
       await client.modifyTextFile(previewItem.name, editText);
       setPreviewItem(null);
       await refreshVault();
+    } catch (e: unknown) {
+      Alert.alert('Modify Error', e instanceof Error ? e.message : 'Unable to modify file');
     } finally {
       setScanning(false);
     }
@@ -241,155 +216,160 @@ export default function App() {
     try {
       const freed = await client.runGc();
       await refreshVault();
-      Alert.alert('Space Reclaimed', `Freed ${formatBytes(freed)} from pool.bin`);
+      Alert.alert('Cleanup Complete', `Freed ${formatBytes(freed)} from pool.bin`);
     } finally {
       setScanning(false);
     }
   };
 
-  const savedWidth = barAnim.interpolate({
-    inputRange: [0, 100],
-    outputRange: ['0%', '100%'],
-  });
-
+  const rawTotal = Math.max(1, stats?.raw_total_bytes ?? 0);
+  const poolShare = (stats?.pool_bytes ?? 0) / rawTotal;
+  const indexShare = (stats?.index_bytes ?? 0) / rawTotal;
+  const savedShare = Math.max(0, 1 - poolShare - indexShare);
   const storedBytes = (stats?.pool_bytes ?? 0) + (stats?.index_bytes ?? 0);
   const savedBytes = Math.max(0, (stats?.raw_total_bytes ?? 0) - storedBytes);
 
   const quickFolders = [
-    { label: 'Downloads', path: `${rootStorage}/Download` },
-    { label: 'Documents', path: `${rootStorage}/Documents` },
-    { label: 'Pictures', path: `${rootStorage}/Pictures` },
-    { label: 'DCIM', path: `${rootStorage}/DCIM` },
+    { label: 'Downloads', icon: 'file-download' as const, path: `${rootStorage}/Download` },
+    { label: 'Documents', icon: 'description' as const, path: `${rootStorage}/Documents` },
+    { label: 'Pictures', icon: 'photo-library' as const, path: `${rootStorage}/Pictures` },
+    { label: 'DCIM', icon: 'camera-alt' as const, path: `${rootStorage}/DCIM` },
   ];
 
   return (
-    <SafeAreaView style={styles.root}>
+    <SafeAreaView style={styles.container}>
       <StatusBar style="dark" />
 
-      <View style={styles.header}>
-        <View style={styles.brandRow}>
-          <Image source={require('./assets/logo.png')} style={styles.logo} />
-          <View>
-            <Text style={styles.brandTitle}>ZeroPool</Text>
-            <Text style={styles.brandSub}>On-Device Storage Vault</Text>
-          </View>
+      {/* Google Drive Style Search Pill Header */}
+      <View style={styles.headerContainer}>
+        <View style={styles.searchBar}>
+          <MaterialIcons name="search" size={22} color="#5f6368" style={{ marginRight: 10 }} />
+          <TextInput
+            style={styles.searchInput}
+            value={query}
+            onChangeText={setQuery}
+            placeholder="Search in ZeroPool"
+            placeholderTextColor="#5f6368"
+          />
+          <Image source={require('./assets/logo.png')} style={styles.avatarLogo} />
         </View>
-        <TouchableOpacity style={styles.scanHeaderBtn} onPress={() => setTab('browse')}>
-          <Text style={styles.scanHeaderTxt}>+ Scan</Text>
-        </TouchableOpacity>
       </View>
 
       {nativeNote ? (
         <View style={styles.errorBanner}>
-          <Text style={styles.errorBannerTxt}>Engine Notice: {nativeNote}</Text>
+          <MaterialIcons name="error-outline" size={18} color="#c5221f" />
+          <Text style={styles.errorTxt}>{nativeNote}</Text>
         </View>
       ) : null}
 
-      {tab === 'vault' ? (
-        <View style={{ flex: 1 }}>
-          <View style={styles.heroCard}>
-            <View style={styles.heroRow}>
-              <View style={styles.ringBadge}>
-                <Text style={styles.ringPct}>{stats ? `${Math.round(stats.savings_pct)}%` : '0%'}</Text>
-                <Text style={styles.ringLabel}>SAVED</Text>
-              </View>
-              <View style={{ flex: 1 }}>
-                <Text style={styles.heroHeadline}>{formatBytes(savedBytes)} saved</Text>
-                <Text style={styles.heroSub}>
-                  {formatBytes(storedBytes)} used for {formatBytes(stats?.raw_total_bytes ?? 0)} of files
-                </Text>
-                <View style={styles.segTrack}>
-                  <Animated.View style={[styles.segSaved, { width: savedWidth }]} />
-                </View>
-                <View style={styles.heroMetaRow}>
-                  <Text style={styles.heroMeta}>{stats?.file_count ?? 0} files</Text>
-                  <Text style={styles.heroMeta}>Pool {formatBytes(stats?.pool_bytes ?? 0)}</Text>
-                </View>
-              </View>
+      {tab === 'drive' ? (
+        <ScrollView contentContainerStyle={styles.scrollContent}>
+          {/* Google Drive Storage Card */}
+          <View style={styles.storageCard}>
+            <View style={styles.storageHeader}>
+              <MaterialIcons name="cloud-queue" size={22} color="#4285f4" />
+              <Text style={styles.storageTitle}>ZeroPool Storage</Text>
+              <Text style={styles.storageUsedText}>
+                {formatBytes(storedBytes)} of {formatBytes(stats?.raw_total_bytes ?? 0)} used
+              </Text>
             </View>
 
-            {(stats?.reclaimable_bytes ?? 0) > 0 ? (
-              <TouchableOpacity style={styles.gcPill} onPress={handleGc}>
-                <Text style={styles.gcPillTxt}>
-                  Clean up {formatBytes(stats?.reclaimable_bytes ?? 0)} unused blocks
-                </Text>
-              </TouchableOpacity>
-            ) : null}
-          </View>
+            <View style={styles.progressBarBackground}>
+              <View style={[styles.progressSegment, { flex: Math.max(0.02, poolShare), backgroundColor: '#4285f4' }]} />
+              <View style={[styles.progressSegment, { flex: Math.max(0.01, indexShare), backgroundColor: '#fbbc04' }]} />
+              <View style={[styles.progressSegment, { flex: Math.max(0.02, savedShare), backgroundColor: '#34a853' }]} />
+            </View>
 
-          <TextInput
-            style={styles.searchBar}
-            value={query}
-            onChangeText={setQuery}
-            placeholder="Search files in vault…"
-            placeholderTextColor="#9CA3AF"
-          />
-
-          <View>
-            <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.chipsRow}>
-              {CATEGORY_CHIPS.map((c) => {
-                const active = category === c.key;
-                return (
-                  <TouchableOpacity
-                    key={c.key}
-                    style={[styles.chip, active && styles.chipActive]}
-                    onPress={() => setCategory(c.key)}
-                  >
-                    <Text style={[styles.chipTxt, active && styles.chipTxtActive]}>{c.label}</Text>
-                  </TouchableOpacity>
-                );
-              })}
-            </ScrollView>
-          </View>
-
-          <FlatList
-            data={filteredFiles}
-            keyExtractor={(item) => item.name}
-            contentContainerStyle={{ paddingBottom: 88 }}
-            ListEmptyComponent={
-              <View style={styles.emptyBox}>
-                <Image source={require('./assets/logo.png')} style={styles.emptyLogo} />
-                <Text style={styles.emptyTitle}>No files in ZeroPool yet</Text>
-                <Text style={styles.emptySub}>
-                  Pick a folder like Downloads or Documents to see how much space ZeroPool can save.
-                </Text>
-                <TouchableOpacity style={styles.emptyBtn} onPress={() => setTab('browse')}>
-                  <Text style={styles.emptyBtnTxt}>Choose a Folder</Text>
+            <View style={styles.storageFooter}>
+              <Text style={styles.storageSubText}>
+                {formatBytes(savedBytes)} saved ({stats ? `${stats.savings_pct.toFixed(1)}%` : '0.0%'}) • {stats?.file_count ?? 0} files
+              </Text>
+              {(stats?.reclaimable_bytes ?? 0) > 0 ? (
+                <TouchableOpacity onPress={handleGc}>
+                  <Text style={styles.cleanupLink}>Clean {formatBytes(stats?.reclaimable_bytes ?? 0)}</Text>
                 </TouchableOpacity>
-              </View>
-            }
-            renderItem={({ item }) => {
-              const badge = getExtBadge(item.name);
-              return (
-                <TouchableOpacity style={styles.fileRow} onPress={() => handleOpenFile(item.name)}>
-                  <View style={[styles.typeBadge, { backgroundColor: badge.bg }]}>
-                    <Text style={[styles.typeBadgeTxt, { color: badge.fg }]}>{badge.tag}</Text>
-                  </View>
-                  <View style={styles.fileInfo}>
-                    <Text style={styles.fileName} numberOfLines={1}>
+              ) : null}
+            </View>
+          </View>
+
+          {/* Section Header + List/Grid Toggle */}
+          <View style={styles.sectionHeader}>
+            <Text style={styles.sectionTitle}>My Vault Files</Text>
+            <TouchableOpacity onPress={() => setIsGridView(!isGridView)} style={styles.toggleButton}>
+              <MaterialIcons name={isGridView ? 'view-list' : 'grid-view'} size={22} color="#5f6368" />
+            </TouchableOpacity>
+          </View>
+
+          {filteredFiles.length === 0 ? (
+            <View style={styles.emptyBox}>
+              <MaterialIcons name="folder-open" size={48} color="#dadce0" />
+              <Text style={styles.emptyTitle}>No files in ZeroPool yet</Text>
+              <Text style={styles.emptySub}>Tap the + button below to pick a folder and save space.</Text>
+            </View>
+          ) : isGridView ? (
+            <FlatList
+              data={filteredFiles}
+              key="GRID"
+              numColumns={2}
+              keyExtractor={(item) => item.name}
+              scrollEnabled={false}
+              columnWrapperStyle={styles.gridRow}
+              renderItem={({ item }) => {
+                const ic = getDriveIcon(item.name);
+                return (
+                  <TouchableOpacity style={styles.gridItemCard} onPress={() => handleOpenFile(item.name)}>
+                    <View style={styles.gridIconContainer}>
+                      <MaterialIcons name={ic.icon} size={38} color={ic.color} />
+                    </View>
+                    <Text style={styles.gridItemName} numberOfLines={1}>
                       {item.name}
                     </Text>
-                    <Text style={styles.fileMeta}>
-                      {formatBytes(item.original_size)} • {WRAP_LABELS[item.wrap_mode] ?? 'RAW'} •{' '}
-                      {item.segment_count} blk
-                    </Text>
-                  </View>
-                  <TouchableOpacity style={styles.moreBtn} onPress={() => setSelectedFile(item)}>
-                    <Text style={styles.moreTxt}>•••</Text>
+                    <View style={styles.gridItemFooter}>
+                      <Text style={styles.gridItemSubText}>{formatBytes(item.original_size)}</Text>
+                      <TouchableOpacity onPress={() => setSelectedFile(item)}>
+                        <MaterialIcons name="more-vert" size={18} color="#5f6368" />
+                      </TouchableOpacity>
+                    </View>
                   </TouchableOpacity>
-                </TouchableOpacity>
-              );
-            }}
-          />
-        </View>
+                );
+              }}
+            />
+          ) : (
+            <FlatList
+              data={filteredFiles}
+              key="LIST"
+              keyExtractor={(item) => item.name}
+              scrollEnabled={false}
+              renderItem={({ item }) => {
+                const ic = getDriveIcon(item.name);
+                return (
+                  <TouchableOpacity style={styles.listItemRow} onPress={() => handleOpenFile(item.name)}>
+                    <View style={styles.listIconBox}>
+                      <MaterialIcons name={ic.icon} size={22} color={ic.color} />
+                    </View>
+                    <View style={styles.listTextContainer}>
+                      <Text style={styles.listTitle} numberOfLines={1}>
+                        {item.name}
+                      </Text>
+                      <Text style={styles.listSubtitle}>
+                        {formatBytes(item.original_size)} • {WRAP_LABELS[item.wrap_mode] ?? 'RAW'}
+                      </Text>
+                    </View>
+                    <TouchableOpacity onPress={() => setSelectedFile(item)} style={styles.listMoreButton}>
+                      <MaterialIcons name="more-vert" size={20} color="#5f6368" />
+                    </TouchableOpacity>
+                  </TouchableOpacity>
+                );
+              }}
+            />
+          )}
+        </ScrollView>
       ) : tab === 'browse' ? (
         <View style={{ flex: 1 }}>
           {!hasStoragePerm ? (
             <View style={styles.permCard}>
-              <Text style={styles.permTitle}>Storage permission required</Text>
-              <Text style={styles.permSub}>
-                Allow ZeroPool to browse your folders so you can pick Downloads, Documents, or Photos directly.
-              </Text>
+              <Text style={styles.permTitle}>Storage access needed</Text>
+              <Text style={styles.permSub}>Grant file access so you can pick folders directly.</Text>
               <TouchableOpacity
                 style={styles.permBtn}
                 onPress={async () => {
@@ -397,19 +377,16 @@ export default function App() {
                   setTimeout(() => loadFolder(''), 1200);
                 }}
               >
-                <Text style={styles.permBtnTxt}>Grant Storage Access</Text>
+                <Text style={styles.permBtnTxt}>Grant Permission</Text>
               </TouchableOpacity>
             </View>
           ) : null}
 
           <View>
-            <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.chipsRow}>
+            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.quickRow}>
               {quickFolders.map((qf) => (
-                <TouchableOpacity
-                  key={qf.label}
-                  style={styles.quickChip}
-                  onPress={() => loadFolder(qf.path)}
-                >
+                <TouchableOpacity key={qf.label} style={styles.quickChip} onPress={() => loadFolder(qf.path)}>
+                  <MaterialIcons name={qf.icon} size={16} color="#1967d2" />
                   <Text style={styles.quickChipTxt}>{qf.label}</Text>
                 </TouchableOpacity>
               ))}
@@ -418,8 +395,8 @@ export default function App() {
 
           <View style={styles.pathBar}>
             {listing?.parent ? (
-              <TouchableOpacity style={styles.upBtn} onPress={() => loadFolder(listing.parent)}>
-                <Text style={styles.upTxt}>‹ Back</Text>
+              <TouchableOpacity onPress={() => loadFolder(listing.parent)} style={styles.upBtn}>
+                <MaterialIcons name="arrow-back" size={20} color="#3c4043" />
               </TouchableOpacity>
             ) : null}
             <Text style={styles.pathTxt} numberOfLines={1}>
@@ -429,116 +406,94 @@ export default function App() {
               style={styles.scanBtn}
               onPress={() => handleScanFolder(listing?.current || rootStorage)}
             >
-              <Text style={styles.scanBtnTxt}>Scan & Save</Text>
+              <MaterialIcons name="analytics" size={16} color="#ffffff" />
+              <Text style={styles.scanBtnTxt}>Scan</Text>
             </TouchableOpacity>
           </View>
 
           <FlatList
             data={listing?.folders ?? []}
             keyExtractor={(item) => item.path}
-            contentContainerStyle={{ paddingBottom: 88 }}
+            contentContainerStyle={{ paddingBottom: 90 }}
             ListEmptyComponent={
-              <Text style={styles.emptySub}>
-                No subfolders here. Tap "Scan & Save" to estimate savings for this folder.
-              </Text>
+              <Text style={styles.emptySub}>No subfolders here. Tap "Scan" to check savings.</Text>
             }
             renderItem={({ item }) => (
-              <TouchableOpacity style={styles.folderRow} onPress={() => loadFolder(item.path)}>
-                <View style={styles.folderIconBox}>
-                  <Text style={styles.folderIconTxt}>DIR</Text>
+              <TouchableOpacity style={styles.listItemRow} onPress={() => loadFolder(item.path)}>
+                <View style={styles.listIconBox}>
+                  <MaterialIcons name="folder" size={22} color="#5f6368" />
                 </View>
-                <Text style={styles.folderName} numberOfLines={1}>
-                  {item.name}
-                </Text>
-                <Text style={styles.chevron}>›</Text>
+                <View style={styles.listTextContainer}>
+                  <Text style={styles.listTitle} numberOfLines={1}>
+                    {item.name}
+                  </Text>
+                </View>
+                <MaterialIcons name="chevron-right" size={22} color="#5f6368" />
               </TouchableOpacity>
             )}
           />
         </View>
       ) : (
-        <ScrollView contentContainerStyle={{ paddingBottom: 96 }}>
-          <View style={styles.heroCard}>
-            <Text style={styles.settingsHeading}>Compression Engine</Text>
-            <Text style={styles.settingsSub}>
-              Choose how ZeroPool stores your files in the Union Pool.
+        <ScrollView contentContainerStyle={styles.scrollContent}>
+          <View style={styles.storageCard}>
+            <Text style={styles.settingsHeading}>ZeroPool Unified Engine</Text>
+            <Text style={styles.storageSubText}>
+              Automatically combines A∪B Union-Pool deduplication, format unwrapping (PDF, DOCX, PNG,
+              PE/ELF BCJ), and adaptive LZMA2 in one unified pass.
             </Text>
-            {(
-              [
-                {
-                  key: 'auto',
-                  title: 'Auto (Recommended)',
-                  desc: 'Compares Pure A∪B and A∪B + LZMA2 and picks the highest savings.',
-                },
-                {
-                  key: 'zero_decode',
-                  title: 'Pure A∪B (Zero-Decode)',
-                  desc: 'Raw Union Pool + direct pointer mapping. Zero decompression on read.',
-                },
-                {
-                  key: 'solid_lzma',
-                  title: 'A∪B + LZMA2 (Max Savings)',
-                  desc: 'Deduplicates first via A∪B, then applies LZMA2 (18%–95% savings).',
-                },
-              ] as const
-            ).map((opt) => {
-              const active = engineMode === opt.key;
-              return (
-                <TouchableOpacity
-                  key={opt.key}
-                  style={[styles.settingOpt, active && styles.settingOptActive]}
-                  onPress={() => setEngineMode(opt.key)}
-                >
-                  <Text style={[styles.settingTitle, active && { color: '#1D4ED8' }]}>
-                    {opt.title} {active ? '✓' : ''}
-                  </Text>
-                  <Text style={styles.settingDesc}>{opt.desc}</Text>
-                </TouchableOpacity>
-              );
-            })}
           </View>
 
-          <View style={styles.heroCard}>
+          <View style={styles.storageCard}>
             <Text style={styles.settingsHeading}>Device Diagnostics</Text>
-            <Text style={styles.diagLine}>App Version: ZeroPool 0.3.1</Text>
+            <Text style={styles.diagLine}>App: ZeroPool 0.4.0</Text>
             <Text style={styles.diagLine}>
               Native Rust Core: {nativeNote ? `Error (${nativeNote})` : 'Loaded (arm64 / armv7)'}
             </Text>
-            <Text style={styles.diagLine}>
-              Storage Access: {hasStoragePerm ? 'Granted' : 'Not Granted'}
-            </Text>
+            <Text style={styles.diagLine}>Storage Access: {hasStoragePerm ? 'Granted' : 'Not Granted'}</Text>
             {!hasStoragePerm ? (
               <TouchableOpacity
-                style={[styles.permBtn, { marginTop: 10 }]}
+                style={[styles.permBtn, { marginTop: 12 }]}
                 onPress={() => client.requestStoragePermission()}
               >
-                <Text style={styles.permBtnTxt}>Grant Storage Access</Text>
+                <Text style={styles.permBtnTxt}>Grant Permission</Text>
               </TouchableOpacity>
             ) : null}
           </View>
         </ScrollView>
       )}
 
+      {/* Google Drive Squircle FAB on Drive tab */}
+      {tab === 'drive' ? (
+        <TouchableOpacity style={styles.fab} onPress={() => setTab('browse')}>
+          <MaterialIcons name="add" size={30} color="#1967d2" />
+        </TouchableOpacity>
+      ) : null}
+
+      {/* Google Material Bottom Navigation */}
       <View style={styles.bottomBar}>
-        <TouchableOpacity
-          style={[styles.tabBtn, tab === 'vault' && styles.tabBtnActive]}
-          onPress={() => setTab('vault')}
-        >
-          <Text style={[styles.tabTxt, tab === 'vault' && styles.tabTxtActive]}>Vault</Text>
+        <TouchableOpacity style={styles.navItem} onPress={() => setTab('drive')}>
+          <View style={[styles.navPill, tab === 'drive' && styles.navPillActive]}>
+            <MaterialIcons name="folder" size={20} color={tab === 'drive' ? '#1967d2' : '#5f6368'} />
+          </View>
+          <Text style={[styles.navTxt, tab === 'drive' && styles.navTxtActive]}>Files</Text>
         </TouchableOpacity>
         <TouchableOpacity
-          style={[styles.tabBtn, tab === 'browse' && styles.tabBtnActive]}
+          style={styles.navItem}
           onPress={() => {
             setTab('browse');
             loadFolder(listing?.current || '');
           }}
         >
-          <Text style={[styles.tabTxt, tab === 'browse' && styles.tabTxtActive]}>Browse</Text>
+          <View style={[styles.navPill, tab === 'browse' && styles.navPillActive]}>
+            <MaterialIcons name="create-new-folder" size={20} color={tab === 'browse' ? '#1967d2' : '#5f6368'} />
+          </View>
+          <Text style={[styles.navTxt, tab === 'browse' && styles.navTxtActive]}>Browse</Text>
         </TouchableOpacity>
-        <TouchableOpacity
-          style={[styles.tabBtn, tab === 'settings' && styles.tabBtnActive]}
-          onPress={() => setTab('settings')}
-        >
-          <Text style={[styles.tabTxt, tab === 'settings' && styles.tabTxtActive]}>Settings</Text>
+        <TouchableOpacity style={styles.navItem} onPress={() => setTab('settings')}>
+          <View style={[styles.navPill, tab === 'settings' && styles.navPillActive]}>
+            <MaterialIcons name="settings" size={20} color={tab === 'settings' ? '#1967d2' : '#5f6368'} />
+          </View>
+          <Text style={[styles.navTxt, tab === 'settings' && styles.navTxtActive]}>Settings</Text>
         </TouchableOpacity>
       </View>
 
@@ -552,24 +507,19 @@ export default function App() {
         onMerge={handleMergeFolder}
       />
 
-      {/* File Action Sheet */}
-      <Modal visible={selectedFile !== null} animationType="fade" transparent>
+      <Modal visible={selectedFile !== null} animationType="fade" transparent onRequestClose={() => setSelectedFile(null)}>
         <TouchableOpacity style={styles.sheetBack} activeOpacity={1} onPress={() => setSelectedFile(null)}>
           <View style={styles.actionSheet}>
             <Text style={styles.sheetTitle} numberOfLines={1}>
               {selectedFile?.name}
             </Text>
-            <TouchableOpacity
-              style={styles.sheetItem}
-              onPress={() => selectedFile && handleOpenFile(selectedFile.name)}
-            >
+            <TouchableOpacity style={styles.sheetItem} onPress={() => selectedFile && handleOpenFile(selectedFile.name)}>
+              <MaterialIcons name="visibility" size={20} color="#3c4043" />
               <Text style={styles.sheetItemTxt}>Read / Edit</Text>
             </TouchableOpacity>
-            <TouchableOpacity
-              style={styles.sheetItem}
-              onPress={() => selectedFile && handleDelete(selectedFile.name)}
-            >
-              <Text style={[styles.sheetItemTxt, { color: '#DC2626' }]}>Delete from Vault</Text>
+            <TouchableOpacity style={styles.sheetItem} onPress={() => selectedFile && handleDelete(selectedFile.name)}>
+              <MaterialIcons name="delete-outline" size={20} color="#ea4335" />
+              <Text style={[styles.sheetItemTxt, { color: '#ea4335' }]}>Delete from ZeroPool</Text>
             </TouchableOpacity>
           </View>
         </TouchableOpacity>
@@ -586,7 +536,7 @@ export default function App() {
                 <Text style={styles.cancelTxt}>Close</Text>
               </TouchableOpacity>
               <TouchableOpacity style={styles.saveBtn} onPress={handleSaveModify}>
-                <Text style={styles.saveTxt}>Save Changes</Text>
+                <Text style={styles.saveTxt}>Save</Text>
               </TouchableOpacity>
             </View>
           </View>
@@ -597,214 +547,215 @@ export default function App() {
 }
 
 const styles = StyleSheet.create({
-  root: { flex: 1, backgroundColor: '#F3F6FB', paddingHorizontal: 16 },
-  header: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', paddingVertical: 14 },
-  brandRow: { flexDirection: 'row', alignItems: 'center', gap: 10 },
-  logo: { width: 38, height: 38, borderRadius: 11 },
-  brandTitle: { color: '#111827', fontSize: 20, fontWeight: '800', letterSpacing: -0.3 },
-  brandSub: { color: '#6B7280', fontSize: 11, fontWeight: '500' },
-  scanHeaderBtn: {
-    backgroundColor: '#1A73E8',
-    paddingHorizontal: 14,
-    paddingVertical: 8,
-    borderRadius: 20,
-  },
-  scanHeaderTxt: { color: '#FFFFFF', fontSize: 13, fontWeight: '700' },
-  errorBanner: { backgroundColor: '#FEE2E2', borderRadius: 12, padding: 10, marginBottom: 10 },
-  errorBannerTxt: { color: '#B91C1C', fontSize: 12, fontWeight: '600' },
-  heroCard: {
-    backgroundColor: '#FFFFFF',
-    borderRadius: 20,
-    padding: 16,
-    marginBottom: 12,
-    elevation: 2,
-    shadowColor: '#0F172A',
-    shadowOpacity: 0.06,
-    shadowRadius: 10,
-  },
-  heroRow: { flexDirection: 'row', alignItems: 'center', gap: 14 },
-  ringBadge: {
-    width: 68,
-    height: 68,
-    borderRadius: 34,
-    borderWidth: 5,
-    borderColor: '#16A34A',
-    backgroundColor: '#F0FDF4',
-    justifyContent: 'center',
-    alignItems: 'center',
-  },
-  ringPct: { color: '#15803D', fontSize: 17, fontWeight: '800' },
-  ringLabel: { color: '#16A34A', fontSize: 9, fontWeight: '800', letterSpacing: 0.5 },
-  heroHeadline: { color: '#111827', fontSize: 18, fontWeight: '800' },
-  heroSub: { color: '#6B7280', fontSize: 12, marginTop: 2, marginBottom: 8 },
-  segTrack: { height: 7, backgroundColor: '#E5E7EB', borderRadius: 4, overflow: 'hidden', marginBottom: 6 },
-  segSaved: { height: 7, backgroundColor: '#16A34A', borderRadius: 4 },
-  heroMetaRow: { flexDirection: 'row', justifyContent: 'space-between' },
-  heroMeta: { color: '#6B7280', fontSize: 11, fontWeight: '600' },
-  gcPill: {
-    marginTop: 12,
-    backgroundColor: '#FEF3C7',
-    borderRadius: 10,
-    paddingVertical: 8,
-    alignItems: 'center',
-  },
-  gcPillTxt: { color: '#B45309', fontWeight: '700', fontSize: 12 },
+  container: { flex: 1, backgroundColor: '#ffffff' },
+  scrollContent: { paddingBottom: 140 },
+  headerContainer: { paddingHorizontal: 16, paddingVertical: 10 },
   searchBar: {
-    backgroundColor: '#FFFFFF',
-    color: '#111827',
-    borderRadius: 14,
-    paddingHorizontal: 14,
-    paddingVertical: 10,
-    marginBottom: 10,
-    elevation: 1,
-  },
-  chipsRow: { marginBottom: 10 },
-  chip: {
-    backgroundColor: '#FFFFFF',
-    paddingHorizontal: 14,
-    paddingVertical: 7,
-    borderRadius: 18,
-    marginRight: 8,
-  },
-  chipActive: { backgroundColor: '#1A73E8' },
-  chipTxt: { color: '#4B5563', fontSize: 12, fontWeight: '600' },
-  chipTxtActive: { color: '#FFFFFF', fontWeight: '700' },
-  emptyBox: { alignItems: 'center', paddingVertical: 36, paddingHorizontal: 24 },
-  emptyLogo: { width: 56, height: 56, borderRadius: 16, marginBottom: 12, opacity: 0.9 },
-  emptyTitle: { color: '#111827', fontSize: 16, fontWeight: '700', marginBottom: 6 },
-  emptySub: { color: '#6B7280', fontSize: 13, textAlign: 'center', lineHeight: 19, marginBottom: 16 },
-  emptyBtn: { backgroundColor: '#1A73E8', paddingHorizontal: 20, paddingVertical: 11, borderRadius: 22 },
-  emptyBtnTxt: { color: '#FFF', fontWeight: '700', fontSize: 13 },
-  fileRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    backgroundColor: '#FFFFFF',
-    borderRadius: 14,
-    padding: 12,
+    backgroundColor: '#f1f3f4',
+    borderRadius: 28,
+    height: 48,
+    paddingHorizontal: 16,
+  },
+  searchInput: { flex: 1, color: '#202124', fontSize: 15 },
+  avatarLogo: { width: 30, height: 30, borderRadius: 15, marginLeft: 8 },
+  errorBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    marginHorizontal: 16,
     marginBottom: 8,
-    elevation: 1,
+    backgroundColor: '#fce8e6',
+    borderRadius: 10,
+    padding: 10,
   },
-  typeBadge: { width: 42, height: 42, borderRadius: 11, justifyContent: 'center', alignItems: 'center', marginRight: 12 },
-  typeBadgeTxt: { fontSize: 11, fontWeight: '800' },
-  fileInfo: { flex: 1 },
-  fileName: { color: '#111827', fontWeight: '600', fontSize: 14 },
-  fileMeta: { color: '#6B7280', fontSize: 11, marginTop: 2 },
-  moreBtn: { paddingHorizontal: 10, paddingVertical: 8 },
-  moreTxt: { color: '#6B7280', fontWeight: '800', fontSize: 12 },
-  permCard: {
-    backgroundColor: '#FEF3C7',
+  errorTxt: { color: '#c5221f', fontSize: 12, flex: 1 },
+  storageCard: {
+    backgroundColor: '#f8f9fa',
+    marginHorizontal: 16,
+    marginTop: 6,
+    borderRadius: 12,
+    padding: 16,
+    borderWidth: 1,
+    borderColor: '#e8eaed',
+  },
+  storageHeader: { flexDirection: 'row', alignItems: 'center', marginBottom: 10 },
+  storageTitle: { fontSize: 15, fontWeight: '600', color: '#3c4043', marginLeft: 8, flex: 1 },
+  storageUsedText: { fontSize: 12, color: '#5f6368' },
+  progressBarBackground: {
+    height: 6,
+    backgroundColor: '#e8eaed',
+    borderRadius: 3,
+    flexDirection: 'row',
+    overflow: 'hidden',
+    marginBottom: 8,
+  },
+  progressSegment: { height: '100%' },
+  storageFooter: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' },
+  storageSubText: { fontSize: 12, color: '#5f6368' },
+  cleanupLink: { fontSize: 12, color: '#1967d2', fontWeight: '600' },
+  sectionHeader: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    paddingHorizontal: 16,
+    marginTop: 18,
+    marginBottom: 8,
+  },
+  sectionTitle: { fontSize: 14, fontWeight: '600', color: '#3c4043' },
+  toggleButton: { padding: 4 },
+  listItemRow: { flexDirection: 'row', alignItems: 'center', paddingVertical: 10, paddingHorizontal: 16 },
+  listIconBox: {
+    width: 40,
+    height: 40,
+    borderRadius: 8,
+    backgroundColor: '#f1f3f4',
+    justifyContent: 'center',
+    alignItems: 'center',
+    marginRight: 14,
+  },
+  listTextContainer: { flex: 1 },
+  listTitle: { fontSize: 14, color: '#202124', fontWeight: '500' },
+  listSubtitle: { fontSize: 12, color: '#5f6368', marginTop: 2 },
+  listMoreButton: { padding: 4 },
+  gridRow: { justifyContent: 'space-between', paddingHorizontal: 16 },
+  gridItemCard: {
+    width: (screenWidth - 44) / 2,
+    backgroundColor: '#f8f9fa',
+    borderRadius: 12,
+    padding: 12,
+    marginBottom: 12,
+    borderWidth: 1,
+    borderColor: '#e8eaed',
+  },
+  gridIconContainer: { height: 56, justifyContent: 'center', alignItems: 'center', marginBottom: 8 },
+  gridItemName: { fontSize: 14, color: '#202124', fontWeight: '500', marginBottom: 4 },
+  gridItemFooter: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginTop: 4 },
+  gridItemSubText: { fontSize: 11, color: '#5f6368' },
+  emptyBox: { alignItems: 'center', paddingVertical: 48, paddingHorizontal: 24 },
+  emptyTitle: { fontSize: 16, fontWeight: '600', color: '#3c4043', marginTop: 12 },
+  emptySub: { fontSize: 13, color: '#5f6368', textAlign: 'center', marginTop: 6 },
+  fab: {
+    position: 'absolute',
+    bottom: 80,
+    right: 20,
+    backgroundColor: '#ffffff',
+    width: 56,
+    height: 56,
     borderRadius: 16,
-    padding: 14,
-    marginBottom: 10,
+    justifyContent: 'center',
+    alignItems: 'center',
+    elevation: 6,
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 3 },
+    shadowOpacity: 0.2,
+    shadowRadius: 4,
   },
-  permTitle: { color: '#92400E', fontWeight: '700', fontSize: 14 },
-  permSub: { color: '#78350F', fontSize: 12, marginTop: 2, marginBottom: 10 },
-  permBtn: { backgroundColor: '#1A73E8', borderRadius: 10, paddingVertical: 9, alignItems: 'center' },
-  permBtnTxt: { color: '#FFF', fontWeight: '700', fontSize: 13 },
+  permCard: {
+    backgroundColor: '#fef7e0',
+    marginHorizontal: 16,
+    marginBottom: 10,
+    borderRadius: 12,
+    padding: 14,
+  },
+  permTitle: { color: '#b06000', fontWeight: '600', fontSize: 14 },
+  permSub: { color: '#5f6368', fontSize: 12, marginTop: 2, marginBottom: 10 },
+  permBtn: { backgroundColor: '#1a73e8', borderRadius: 8, paddingVertical: 9, alignItems: 'center' },
+  permBtnTxt: { color: '#ffffff', fontWeight: '600', fontSize: 13 },
+  quickRow: { paddingHorizontal: 16, paddingBottom: 10, gap: 8 },
   quickChip: {
-    backgroundColor: '#DBEAFE',
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    backgroundColor: '#e8f0fe',
     paddingHorizontal: 14,
     paddingVertical: 8,
     borderRadius: 18,
-    marginRight: 8,
   },
-  quickChipTxt: { color: '#1D4ED8', fontWeight: '700', fontSize: 12 },
+  quickChipTxt: { color: '#1967d2', fontWeight: '600', fontSize: 12 },
   pathBar: {
     flexDirection: 'row',
     alignItems: 'center',
-    backgroundColor: '#FFFFFF',
-    borderRadius: 14,
+    marginHorizontal: 16,
+    marginBottom: 8,
+    backgroundColor: '#f1f3f4',
+    borderRadius: 12,
     padding: 8,
-    marginBottom: 10,
-    elevation: 1,
     gap: 8,
   },
-  upBtn: { backgroundColor: '#F3F4F6', paddingHorizontal: 10, paddingVertical: 7, borderRadius: 8 },
-  upTxt: { color: '#111827', fontWeight: '700', fontSize: 12 },
-  pathTxt: { flex: 1, color: '#6B7280', fontSize: 12 },
-  scanBtn: { backgroundColor: '#1A73E8', paddingHorizontal: 14, paddingVertical: 8, borderRadius: 10 },
-  scanBtnTxt: { color: '#FFF', fontWeight: '700', fontSize: 12 },
-  folderRow: {
+  upBtn: { padding: 4 },
+  pathTxt: { flex: 1, color: '#3c4043', fontSize: 12 },
+  scanBtn: {
     flexDirection: 'row',
     alignItems: 'center',
-    backgroundColor: '#FFFFFF',
-    borderRadius: 14,
-    padding: 12,
-    marginBottom: 8,
-    elevation: 1,
+    gap: 4,
+    backgroundColor: '#1a73e8',
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+    borderRadius: 8,
   },
-  folderIconBox: {
-    width: 38,
-    height: 38,
-    borderRadius: 10,
-    backgroundColor: '#DBEAFE',
-    justifyContent: 'center',
-    alignItems: 'center',
-    marginRight: 12,
-  },
-  folderIconTxt: { color: '#1D4ED8', fontWeight: '800', fontSize: 10 },
-  folderName: { flex: 1, color: '#111827', fontWeight: '600', fontSize: 14 },
-  chevron: { color: '#9CA3AF', fontSize: 20, fontWeight: '600' },
+  scanBtnTxt: { color: '#ffffff', fontWeight: '600', fontSize: 12 },
   bottomBar: {
     position: 'absolute',
     bottom: 0,
     left: 0,
     right: 0,
     flexDirection: 'row',
-    backgroundColor: '#FFFFFF',
+    backgroundColor: '#f8f9fa',
     borderTopWidth: 1,
-    borderTopColor: '#E5E7EB',
-    paddingVertical: 10,
-    paddingHorizontal: 16,
-    gap: 10,
+    borderTopColor: '#e8eaed',
+    paddingVertical: 8,
   },
-  tabBtn: { flex: 1, paddingVertical: 10, borderRadius: 20, alignItems: 'center' },
-  tabBtnActive: { backgroundColor: '#DBEAFE' },
-  tabTxt: { color: '#6B7280', fontWeight: '600', fontSize: 13 },
-  tabTxtActive: { color: '#1D4ED8', fontWeight: '700' },
-  sheetBack: { flex: 1, backgroundColor: 'rgba(15, 23, 42, 0.4)', justifyContent: 'flex-end' },
-  actionSheet: {
-    backgroundColor: '#FFFFFF',
-    borderTopLeftRadius: 22,
-    borderTopRightRadius: 22,
-    padding: 20,
+  navItem: { flex: 1, alignItems: 'center' },
+  navPill: { paddingHorizontal: 18, paddingVertical: 4, borderRadius: 16, marginBottom: 2 },
+  navPillActive: { backgroundColor: '#d2e3fc' },
+  navTxt: { fontSize: 11, color: '#5f6368', fontWeight: '500' },
+  navTxtActive: { color: '#1967d2', fontWeight: '600' },
+  sheetBack: { flex: 1, backgroundColor: 'rgba(32, 33, 36, 0.45)', justifyContent: 'flex-end' },
+  actionSheet: { backgroundColor: '#ffffff', borderTopLeftRadius: 20, borderTopRightRadius: 20, padding: 20 },
+  sheetTitle: { color: '#202124', fontSize: 15, fontWeight: '600', marginBottom: 12 },
+  sheetItem: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    paddingVertical: 14,
+    borderTopWidth: 1,
+    borderTopColor: '#f1f3f4',
   },
-  sheetTitle: { color: '#111827', fontSize: 15, fontWeight: '700', marginBottom: 12 },
-  sheetItem: { paddingVertical: 14, borderTopWidth: 1, borderTopColor: '#F3F4F6' },
-  sheetItemTxt: { color: '#1F2937', fontSize: 15, fontWeight: '600' },
-  modalBack: { flex: 1, backgroundColor: 'rgba(15, 23, 42, 0.45)', justifyContent: 'center', padding: 18 },
-  modalCard: { backgroundColor: '#FFFFFF', borderRadius: 20, padding: 18 },
-  modalTitle: { color: '#111827', fontSize: 16, fontWeight: '700' },
-  modalSub: { color: '#1A73E8', fontSize: 12, marginBottom: 10 },
+  sheetItemTxt: { color: '#3c4043', fontSize: 15, fontWeight: '500' },
+  modalBack: { flex: 1, backgroundColor: 'rgba(32, 33, 36, 0.5)', justifyContent: 'center', padding: 18 },
+  modalCard: { backgroundColor: '#ffffff', borderRadius: 16, padding: 18 },
+  modalTitle: { color: '#202124', fontSize: 16, fontWeight: '600' },
+  modalSub: { color: '#1a73e8', fontSize: 12, marginBottom: 10 },
   editor: {
-    backgroundColor: '#F9FAFB',
-    color: '#111827',
-    borderRadius: 12,
+    backgroundColor: '#f8f9fa',
+    color: '#202124',
+    borderRadius: 10,
     padding: 12,
     height: 180,
     textAlignVertical: 'top',
     fontSize: 13,
     borderWidth: 1,
-    borderColor: '#E5E7EB',
+    borderColor: '#e8eaed',
     marginBottom: 12,
   },
   modalActions: { flexDirection: 'row', justifyContent: 'flex-end', gap: 10 },
   cancelBtn: { paddingHorizontal: 14, paddingVertical: 10 },
-  cancelTxt: { color: '#6B7280', fontWeight: '600' },
-  saveBtn: { backgroundColor: '#1A73E8', paddingHorizontal: 16, paddingVertical: 10, borderRadius: 12 },
-  saveTxt: { color: '#FFFFFF', fontWeight: '700' },
-  settingsHeading: { color: '#111827', fontSize: 16, fontWeight: '800', marginBottom: 4 },
-  settingsSub: { color: '#6B7280', fontSize: 12, marginBottom: 12 },
+  cancelTxt: { color: '#5f6368', fontWeight: '600' },
+  saveBtn: { backgroundColor: '#1a73e8', paddingHorizontal: 16, paddingVertical: 10, borderRadius: 10 },
+  saveTxt: { color: '#ffffff', fontWeight: '600' },
+  settingsHeading: { fontSize: 15, fontWeight: '600', color: '#202124', marginBottom: 4 },
   settingOpt: {
     borderWidth: 1,
-    borderColor: '#E5E7EB',
-    borderRadius: 14,
+    borderColor: '#e8eaed',
+    borderRadius: 10,
     padding: 12,
-    marginBottom: 8,
-    backgroundColor: '#F9FAFB',
+    marginTop: 8,
+    backgroundColor: '#ffffff',
   },
-  settingOptActive: { borderColor: '#1A73E8', backgroundColor: '#EFF6FF' },
-  settingTitle: { color: '#111827', fontSize: 14, fontWeight: '700', marginBottom: 2 },
-  settingDesc: { color: '#6B7280', fontSize: 12, lineHeight: 17 },
-  diagLine: { color: '#4B5563', fontSize: 13, marginTop: 6 },
+  settingOptActive: { borderColor: '#1a73e8', backgroundColor: '#e8f0fe' },
+  settingTitle: { color: '#202124', fontSize: 14, fontWeight: '600', marginBottom: 2 },
+  settingDesc: { color: '#5f6368', fontSize: 12, lineHeight: 17 },
+  diagLine: { color: '#5f6368', fontSize: 13, marginTop: 6 },
 });

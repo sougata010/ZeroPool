@@ -5,12 +5,17 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use crate::unwrap::{rewrap_by_mode, unwrap_by_content, zlib_compress, zlib_decompress};
+use crate::unwrap::{
+    lzma_compress_bytes, lzma_decompress_bytes, rewrap_by_mode, unwrap_by_content, zlib_compress, zlib_decompress,
+};
 use crate::{decode_uvarint, encode_uvarint, hash_window, UnionPool};
 
 const DRIVE_DATA_FILE: &str = "pool.bin";
 const DRIVE_INDEX_FILE: &str = "page_table.fidx";
-const FIDX_MAGIC: &[u8; 4] = b"RFX1";
+const FIDX_MAGIC: &[u8; 4] = b"RFX2";
+
+pub const CODEC_RAW: u8 = 0;
+pub const CODEC_LZMA: u8 = 2;
 
 #[derive(Clone, Debug)]
 pub struct SegmentEntry {
@@ -18,6 +23,7 @@ pub struct SegmentEntry {
     pub offset: usize,
     pub length: usize,
     pub refcount: usize,
+    pub codec: u8,
 }
 
 #[derive(Clone, Debug)]
@@ -163,6 +169,8 @@ impl VirtualDrive {
             let offset = decode_uvarint(&buf, &mut pos)?;
             let length = decode_uvarint(&buf, &mut pos)?;
             let refcount = decode_uvarint(&buf, &mut pos)?;
+            let codec = *buf.get(pos).ok_or_else(|| "truncated codec".to_string())?;
+            pos += 1;
             self.segments.insert(
                 sid,
                 SegmentEntry {
@@ -170,6 +178,7 @@ impl VirtualDrive {
                     offset,
                     length,
                     refcount,
+                    codec,
                 },
             );
         }
@@ -226,6 +235,7 @@ impl VirtualDrive {
             encode_uvarint(seg.offset, &mut out);
             encode_uvarint(seg.length, &mut out);
             encode_uvarint(seg.refcount, &mut out);
+            out.push(seg.codec);
         }
         encode_uvarint(self.files.len(), &mut out);
         for f in self.files.values() {
@@ -256,12 +266,31 @@ impl VirtualDrive {
 
     fn build_matcher(&self, pool_bytes: &[u8]) -> (UnionPool, HashMap<(usize, usize), usize>) {
         let mut pool = UnionPool::new(8, 16);
-        pool.arena = pool_bytes.to_vec();
         let mut span_to_seg = HashMap::new();
-        for seg in self.segments.values() {
-            if seg.refcount > 0 {
-                span_to_seg.insert((seg.offset, seg.length), seg.seg_id);
-                pool.index_existing_range(seg.offset, seg.length);
+        let all_raw = self.segments.values().filter(|s| s.refcount > 0).all(|s| s.codec == CODEC_RAW);
+        if all_raw {
+            pool.arena = pool_bytes.to_vec();
+            for seg in self.segments.values() {
+                if seg.refcount > 0 {
+                    span_to_seg.insert((seg.offset, seg.length), seg.seg_id);
+                    pool.index_existing_range(seg.offset, seg.length);
+                }
+            }
+        } else {
+            for seg in self.segments.values() {
+                if seg.refcount > 0 && seg.offset + seg.length <= pool_bytes.len() {
+                    let slice = &pool_bytes[seg.offset..seg.offset + seg.length];
+                    let raw = if seg.codec == CODEC_LZMA {
+                        lzma_decompress_bytes(slice).unwrap_or_else(|| slice.to_vec())
+                    } else {
+                        slice.to_vec()
+                    };
+                    let raw_off = pool.arena.len();
+                    let raw_len = raw.len();
+                    pool.arena.extend_from_slice(&raw);
+                    span_to_seg.insert((raw_off, raw_len), seg.seg_id);
+                    pool.index_existing_range(raw_off, raw_len);
+                }
             }
         }
         (pool, span_to_seg)
@@ -273,6 +302,9 @@ impl VirtualDrive {
         data: &[u8],
         pool: &mut UnionPool,
         span_to_seg: &mut HashMap<(usize, usize), usize>,
+        universal: bool,
+        pending_pool: &mut Option<Vec<u8>>,
+        base_pool_off: usize,
     ) {
         let (wrap_mode, exposed, wrap_meta) = unwrap_by_content(name, data);
 
@@ -289,13 +321,47 @@ impl VirtualDrive {
             }
             let sid = self.next_seg_id;
             self.next_seg_id += 1;
+
+            let (phys_off, phys_len, codec) = if universal {
+                if let Some(ref mut pend) = pending_pool {
+                    let raw_slice = &pool.arena[s.offset..s.offset + s.length];
+                    if raw_slice.len() >= 128 && raw_slice.len() <= 8 * 1024 * 1024 {
+                        if let Some(comp) = lzma_compress_bytes(raw_slice) {
+                            if comp.len() < raw_slice.len() {
+                                let off = base_pool_off + pend.len();
+                                let len = comp.len();
+                                pend.extend_from_slice(&comp);
+                                (off, len, CODEC_LZMA)
+                            } else {
+                                let off = base_pool_off + pend.len();
+                                pend.extend_from_slice(raw_slice);
+                                (off, raw_slice.len(), CODEC_RAW)
+                            }
+                        } else {
+                            let off = base_pool_off + pend.len();
+                            pend.extend_from_slice(raw_slice);
+                            (off, raw_slice.len(), CODEC_RAW)
+                        }
+                    } else {
+                        let off = base_pool_off + pend.len();
+                        pend.extend_from_slice(raw_slice);
+                        (off, raw_slice.len(), CODEC_RAW)
+                    }
+                } else {
+                    (s.offset, s.length, CODEC_RAW)
+                }
+            } else {
+                (s.offset, s.length, CODEC_RAW)
+            };
+
             self.segments.insert(
                 sid,
                 SegmentEntry {
                     seg_id: sid,
-                    offset: s.offset,
-                    length: s.length,
+                    offset: phys_off,
+                    length: phys_len,
                     refcount: 1,
+                    codec,
                 },
             );
             span_to_seg.insert(key, sid);
@@ -322,7 +388,8 @@ impl VirtualDrive {
         let pool_bytes = fs::read(&self.pool_path).map_err(|e| e.to_string())?;
         let old_len = pool_bytes.len();
         let (mut pool, mut span_to_seg) = self.build_matcher(&pool_bytes);
-        self.add_into(name, data, &mut pool, &mut span_to_seg);
+        let mut no_pend = None;
+        self.add_into(name, data, &mut pool, &mut span_to_seg, false, &mut no_pend, old_len);
         if pool.arena.len() > old_len {
             let mut f = OpenOptions::new()
                 .append(true)
@@ -333,7 +400,7 @@ impl VirtualDrive {
         self.save()
     }
 
-    pub fn add_folder<P: AsRef<Path>>(&mut self, folder: P) -> Result<usize, String> {
+    pub fn add_folder<P: AsRef<Path>>(&mut self, folder: P, universal: bool) -> Result<usize, String> {
         let mut raw_files = Vec::new();
         crate::collect_folder_files(folder.as_ref(), folder.as_ref(), &mut raw_files);
         let clustered = cluster_files_by_similarity(raw_files);
@@ -345,11 +412,20 @@ impl VirtualDrive {
         let pool_bytes = fs::read(&self.pool_path).map_err(|e| e.to_string())?;
         let old_len = pool_bytes.len();
         let (mut pool, mut span_to_seg) = self.build_matcher(&pool_bytes);
+        let mut pending = if universal { Some(Vec::new()) } else { None };
         let count = clustered.len();
         for (name, data) in clustered {
-            self.add_into(&name, &data, &mut pool, &mut span_to_seg);
+            self.add_into(&name, &data, &mut pool, &mut span_to_seg, universal, &mut pending, old_len);
         }
-        if pool.arena.len() > old_len {
+        if let Some(pend) = pending {
+            if !pend.is_empty() {
+                let mut f = OpenOptions::new()
+                    .append(true)
+                    .open(&self.pool_path)
+                    .map_err(|e| e.to_string())?;
+                f.write_all(&pend).map_err(|e| e.to_string())?;
+            }
+        } else if pool.arena.len() > old_len {
             let mut f = OpenOptions::new()
                 .append(true)
                 .open(&self.pool_path)
@@ -375,7 +451,12 @@ impl VirtualDrive {
             f.seek(SeekFrom::Start(seg.offset as u64)).map_err(|e| e.to_string())?;
             let mut chunk = vec![0u8; seg.length];
             f.read_exact(&mut chunk).map_err(|e| e.to_string())?;
-            out.extend_from_slice(&chunk);
+            if seg.codec == CODEC_LZMA {
+                let dec = lzma_decompress_bytes(&chunk).ok_or_else(|| "lzma decompress failed".to_string())?;
+                out.extend_from_slice(&dec);
+            } else {
+                out.extend_from_slice(&chunk);
+            }
         }
         let restored = rewrap_by_mode(entry.wrap_mode, &out, &entry.wrap_meta).map_err(|e| e.to_string())?;
         if restored.len() != entry.original_size || fnv1a_64(&restored) != entry.digest {
@@ -420,6 +501,7 @@ impl VirtualDrive {
                         offset: new_off,
                         length: seg.length,
                         refcount: seg.refcount,
+                        codec: seg.codec,
                     },
                 );
             }

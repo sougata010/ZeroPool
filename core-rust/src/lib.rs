@@ -372,13 +372,11 @@ pub(crate) fn collect_folder_files(dir: &Path, base: &Path, out: &mut Vec<(Strin
     }
 }
 
-/// Streaming, OOM-safe strategy estimator that reads one file at a time.
+/// Single unified, OOM-safe strategy estimator (A∪B Union Pool + unwrappers + LZMA2).
 pub fn search_optimal_strategies_streaming(paths: &[(String, PathBuf, u64)]) -> Vec<StrategyEstimate> {
     let mut raw_total = 0usize;
-    let mut pool_fine = UnionPool::new(8, 16);
-    let mut map_fine = Vec::new();
-    let mut pool_coarse = UnionPool::new(16, 64);
-    let mut map_coarse = Vec::new();
+    let mut pool = UnionPool::new(8, 16);
+    let mut map_buf = Vec::new();
 
     let mut budget = 0u64;
     for (name, path, sz) in paths {
@@ -392,71 +390,45 @@ pub fn search_optimal_strategies_streaming(paths: &[(String, PathBuf, u64)]) -> 
         raw_total += data.len();
 
         let (_, exp, meta) = unwrap_by_content(name, &data);
-        let r_fine = pool_fine.add_file(name, &exp);
-        encode_uvarint(r_fine.name.len(), &mut map_fine);
-        map_fine.extend_from_slice(r_fine.name.as_bytes());
-        encode_uvarint(data.len(), &mut map_fine);
-        encode_uvarint(meta.len(), &mut map_fine);
-        encode_uvarint(r_fine.spans.len(), &mut map_fine);
-        for s in &r_fine.spans {
-            encode_uvarint(s.offset, &mut map_fine);
-            encode_uvarint(s.length, &mut map_fine);
+        let r = pool.add_file(name, &exp);
+        encode_uvarint(r.name.len(), &mut map_buf);
+        map_buf.extend_from_slice(r.name.as_bytes());
+        encode_uvarint(data.len(), &mut map_buf);
+        encode_uvarint(meta.len(), &mut map_buf);
+        encode_uvarint(r.spans.len(), &mut map_buf);
+        for s in &r.spans {
+            encode_uvarint(s.offset, &mut map_buf);
+            encode_uvarint(s.length, &mut map_buf);
         }
-
-        let r_coarse = pool_coarse.add_file(name, &data);
-        encode_uvarint(r_coarse.name.len(), &mut map_coarse);
-        map_coarse.extend_from_slice(r_coarse.name.as_bytes());
-        encode_uvarint(data.len(), &mut map_coarse);
-        encode_uvarint(r_coarse.spans.len(), &mut map_coarse);
-        for s in &r_coarse.spans {
-            encode_uvarint(s.offset, &mut map_coarse);
-            encode_uvarint(s.length, &mut map_coarse);
-        }
-        // `data` and `exp` are dropped here at end of loop iteration -> minimal RAM!
     }
 
-    let fine_map_len = 14 + zlib_compress(&map_fine, 6).map(|c| c.len().min(map_fine.len())).unwrap_or(map_fine.len());
-    let coarse_map_len = 14 + zlib_compress(&map_coarse, 6).map(|c| c.len().min(map_coarse.len())).unwrap_or(map_coarse.len());
-
-    let fine_total = pool_fine.arena.len() + fine_map_len;
-    let coarse_total = pool_coarse.arena.len() + coarse_map_len;
-    let solid_pool_len = if pool_fine.arena.len() <= 16 * 1024 * 1024 {
-        lzma_compress_bytes(&pool_fine.arena)
-            .map(|c| c.len().min(pool_fine.arena.len()))
-            .unwrap_or(pool_fine.arena.len())
+    let map_len = 14 + zlib_compress(&map_buf, 6).map(|c| c.len().min(map_buf.len())).unwrap_or(map_buf.len());
+    let pool_len = if pool.arena.len() <= 16 * 1024 * 1024 {
+        lzma_compress_bytes(&pool.arena)
+            .map(|c| c.len().min(pool.arena.len()))
+            .unwrap_or(pool.arena.len())
     } else {
-        zlib_compress(&pool_fine.arena, 6)
-            .map(|c| c.len().min(pool_fine.arena.len()))
-            .unwrap_or(pool_fine.arena.len())
+        zlib_compress(&pool.arena, 6)
+            .map(|c| c.len().min(pool.arena.len()))
+            .unwrap_or(pool.arena.len())
     };
-    let solid_total = solid_pool_len + fine_map_len;
+    let total = pool_len + map_len;
+    let saved = raw_total.saturating_sub(total);
+    let pct = if raw_total == 0 {
+        0.0
+    } else {
+        (1.0 - (total as f64 / raw_total as f64)) * 100.0
+    };
 
-    let mut results = vec![
-        ("zero_decode_unwrap", pool_fine.arena.len(), fine_map_len, fine_total),
-        ("zero_decode_fast", pool_coarse.arena.len(), coarse_map_len, coarse_total),
-        ("solid_lzma_union", solid_pool_len, fine_map_len, solid_total),
-    ]
-    .into_iter()
-    .map(|(name, pool_len, map_len, total)| {
-        let saved = raw_total.saturating_sub(total);
-        let pct = if raw_total == 0 {
-            0.0
-        } else {
-            (1.0 - (total as f64 / raw_total as f64)) * 100.0
-        };
-        StrategyEstimate {
-            name,
-            raw_total_bytes: raw_total,
-            union_pool_bytes: pool_len,
-            mapping_bytes: map_len,
-            total_bytes: total,
-            saved_bytes: saved,
-            savings_pct: pct,
-        }
-    })
-    .collect::<Vec<_>>();
-    results.sort_by_key(|e| e.total_bytes);
-    results
+    vec![StrategyEstimate {
+        name: "zeropool_unified",
+        raw_total_bytes: raw_total,
+        union_pool_bytes: pool_len,
+        mapping_bytes: map_len,
+        total_bytes: total,
+        saved_bytes: saved,
+        savings_pct: pct,
+    }]
 }
 
 fn b64_encode(data: &[u8]) -> String {
@@ -565,17 +537,27 @@ pub extern "C" fn filebin_estimate_folder_json(folder_path: *const c_char) -> *m
 }
 
 #[no_mangle]
-pub extern "C" fn filebin_drive_add_folder(drive_dir: *const c_char, folder_path: *const c_char) -> *mut c_char {
+pub extern "C" fn filebin_drive_add_folder(
+    drive_dir: *const c_char,
+    folder_path: *const c_char,
+    universal: bool,
+) -> *mut c_char {
     let (Some(d), Some(f)) = (unsafe { cstr_to_str(drive_dir) }, unsafe { cstr_to_str(folder_path) }) else {
         return std::ptr::null_mut();
     };
-    match VirtualDrive::open(d).and_then(|mut drv| {
-        let added = drv.add_folder(f)?;
-        let st = drv.stats();
-        Ok(format!("{{\"added\":{},\"savings_pct\":{:.2}}}", added, st.savings_pct))
-    }) {
-        Ok(s) => to_c_ptr(s),
-        Err(e) => to_c_ptr(format!("{{\"error\":\"{}\"}}", e.replace('"', "\\\""))),
+    let d_owned = d.to_string();
+    let f_owned = f.to_string();
+    let res = std::panic::catch_unwind(move || {
+        VirtualDrive::open(&d_owned).and_then(|mut drv| {
+            let added = drv.add_folder(&f_owned, universal)?;
+            let st = drv.stats();
+            Ok(format!("{{\"added\":{},\"savings_pct\":{:.2}}}", added, st.savings_pct))
+        })
+    });
+    match res {
+        Ok(Ok(s)) => to_c_ptr(s),
+        Ok(Err(e)) => to_c_ptr(format!("{{\"error\":\"{}\"}}", e.replace('"', "\\\""))),
+        Err(_) => to_c_ptr("{\"error\":\"native add_folder panic recovered\"}".to_string()),
     }
 }
 

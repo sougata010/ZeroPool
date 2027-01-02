@@ -3,7 +3,7 @@
 #include <stddef.h>
 
 extern char* filebin_estimate_folder_json(const char* folder_path);
-extern char* filebin_drive_add_folder(const char* drive_dir, const char* folder_path);
+extern char* filebin_drive_add_folder(const char* drive_dir, const char* folder_path, bool universal);
 extern char* filebin_drive_stats_json(const char* drive_dir);
 extern char* filebin_drive_list_json(const char* drive_dir);
 extern char* filebin_drive_read_base64(const char* drive_dir, const char* name);
@@ -28,10 +28,10 @@ Java_com_filebin_drive_FileBinNativeModule_nativeEstimateFolder(JNIEnv* env, job
 }
 
 JNIEXPORT jstring JNICALL
-Java_com_filebin_drive_FileBinNativeModule_nativeAddFolder(JNIEnv* env, jobject thiz, jstring driveDir, jstring folderPath) {
+Java_com_filebin_drive_FileBinNativeModule_nativeAddFolder(JNIEnv* env, jobject thiz, jstring driveDir, jstring folderPath, jboolean universal) {
     const char* d = (*env)->GetStringUTFChars(env, driveDir, NULL);
     const char* f = (*env)->GetStringUTFChars(env, folderPath, NULL);
-    char* res = filebin_drive_add_folder(d, f);
+    char* res = filebin_drive_add_folder(d, f, universal == JNI_TRUE);
     (*env)->ReleaseStringUTFChars(env, driveDir, d);
     (*env)->ReleaseStringUTFChars(env, folderPath, f);
     return take_rust_str(env, res);

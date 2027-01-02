@@ -124,9 +124,11 @@ export class DriveClient {
     return data;
   }
 
-  async addFolder(folder: string, universal = false): Promise<{ added: number; savings_pct: number }> {
+  async addFolder(folder: string, universal = false): Promise<{ added: number; savings_pct: number; error?: string }> {
     if (NativeFileBin) {
-      return JSON.parse(await NativeFileBin.addFolderJson(folder));
+      const parsed = JSON.parse(await NativeFileBin.addFolderJson(folder, universal));
+      if (parsed.error) throw new Error(parsed.error);
+      return parsed;
     }
     const res = await fetch(`${this.apiBase}/api/add-folder`, {
       method: 'POST',

@@ -43,7 +43,7 @@ class FileBinNativeModule(private val reactContext: ReactApplicationContext) :
     }
 
     private external fun nativeEstimateFolder(folderPath: String): String
-    private external fun nativeAddFolder(driveDir: String, folderPath: String): String
+    private external fun nativeAddFolder(driveDir: String, folderPath: String, universal: Boolean): String
     private external fun nativeGetStats(driveDir: String): String
     private external fun nativeListFiles(driveDir: String): String
     private external fun nativeReadBase64(driveDir: String, name: String): String
@@ -115,10 +115,10 @@ class FileBinNativeModule(private val reactContext: ReactApplicationContext) :
     }
 
     @ReactMethod
-    fun addFolderJson(folderPath: String, promise: Promise) {
+    fun addFolderJson(folderPath: String, universal: Boolean, promise: Promise) {
         if (!nativeLoaded) { promise.reject("ERR_NATIVE", loadError ?: "Native library not loaded"); return }
         executor.execute {
-            try { promise.resolve(nativeAddFolder(resolveDriveDir(), folderPath)) }
+            try { promise.resolve(nativeAddFolder(resolveDriveDir(), folderPath, universal)) }
             catch (e: Exception) { promise.reject("ERR_ADD", e) }
         }
     }
