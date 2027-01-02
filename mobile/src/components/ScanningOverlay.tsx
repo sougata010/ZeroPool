@@ -1,84 +1,82 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { Animated, Easing, Modal, StyleSheet, Text, View } from 'react-native';
+import React from 'react';
+import { ActivityIndicator, Image, Modal, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
+import { formatBytes } from '../api';
+import { ZP_COLORS } from './UI';
 
-const STAGES = [
-  'Reading folder structure…',
-  'Sampling file entropy & headers…',
-  'Clustering similar files via SimHash…',
-  'Deduplicating shared bytes into Union Pool…',
-  'Updating delta-encoded Page Table…',
-];
+const LOGO_SRC = require('../../assets/logo.png');
+
+export interface QueueProgress {
+  currentBatch: number;
+  totalBatches: number;
+  processedBytes: number;
+  totalBytes: number;
+  elapsedSec: number;
+  etaSec: number | null;
+}
 
 interface Props {
   visible: boolean;
   title?: string;
+  progress?: QueueProgress | null;
+  onCancel?: () => void;
 }
 
-export const ScanningOverlay: React.FC<Props> = ({ visible, title = 'Analyzing Files' }) => {
-  const pulse = useRef(new Animated.Value(0.92)).current;
-  const sweep = useRef(new Animated.Value(0)).current;
-  const [stageIdx, setStageIdx] = useState(0);
+function formatDuration(sec: number): string {
+  const s = Math.max(0, Math.floor(sec));
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  return `${String(m).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
+}
 
-  useEffect(() => {
-    if (!visible) return;
-    setStageIdx(0);
-
-    const pulseAnim = Animated.loop(
-      Animated.sequence([
-        Animated.timing(pulse, {
-          toValue: 1.08,
-          duration: 700,
-          easing: Easing.inOut(Easing.ease),
-          useNativeDriver: true,
-        }),
-        Animated.timing(pulse, {
-          toValue: 0.92,
-          duration: 700,
-          easing: Easing.inOut(Easing.ease),
-          useNativeDriver: true,
-        }),
-      ])
-    );
-
-    const sweepAnim = Animated.loop(
-      Animated.timing(sweep, {
-        toValue: 1,
-        duration: 1300,
-        easing: Easing.linear,
-        useNativeDriver: true,
-      })
-    );
-
-    pulseAnim.start();
-    sweepAnim.start();
-    const timer = setInterval(() => {
-      setStageIdx((prev) => (prev + 1) % STAGES.length);
-    }, 1100);
-
-    return () => {
-      pulseAnim.stop();
-      sweepAnim.stop();
-      clearInterval(timer);
-    };
-  }, [visible, pulse, sweep]);
-
-  const barTranslate = sweep.interpolate({
-    inputRange: [0, 1],
-    outputRange: [-120, 220],
-  });
+export const ScanningOverlay: React.FC<Props> = ({
+  visible,
+  title = 'Scanning Folder',
+  progress = null,
+  onCancel,
+}) => {
+  const pct =
+    progress && progress.totalBytes > 0
+      ? Math.min(100, Math.round((progress.processedBytes / progress.totalBytes) * 100))
+      : 0;
 
   return (
     <Modal visible={visible} transparent animationType="fade">
       <View style={styles.backdrop}>
         <View style={styles.card}>
-          <Animated.View style={[styles.ring, { transform: [{ scale: pulse }] }]}>
-            <View style={styles.coreDot} />
-          </Animated.View>
-          <Text style={styles.title}>{title}</Text>
-          <Text style={styles.stage}>{STAGES[stageIdx]}</Text>
-          <View style={styles.track}>
-            <Animated.View style={[styles.bar, { transform: [{ translateX: barTranslate }] }]} />
+          <View style={styles.logoRow}>
+            <Image source={LOGO_SRC} style={styles.logo} resizeMode="contain" />
+            <Text style={styles.title}>{title}</Text>
           </View>
+
+          {progress ? (
+            <View style={styles.progressBox}>
+              <Text style={styles.stage}>
+                Batch {progress.currentBatch} of {progress.totalBatches} • {pct}%
+              </Text>
+              <Text style={styles.bytesMeta}>
+                {formatBytes(progress.processedBytes)} of {formatBytes(progress.totalBytes)}
+              </Text>
+              <View style={styles.track}>
+                <View style={[styles.fillBar, { width: `${pct}%` }]} />
+              </View>
+              <View style={styles.timerRow}>
+                <Text style={styles.timerTxt}>Elapsed {formatDuration(progress.elapsedSec)}</Text>
+                <Text style={styles.timerTxt}>
+                  {progress.etaSec !== null ? `~${formatDuration(progress.etaSec)} left` : 'Starting…'}
+                </Text>
+              </View>
+              {onCancel ? (
+                <TouchableOpacity style={styles.cancelBtn} onPress={onCancel} activeOpacity={0.8}>
+                  <Text style={styles.cancelTxt}>Stop</Text>
+                </TouchableOpacity>
+              ) : null}
+            </View>
+          ) : (
+            <View style={styles.scanWait}>
+              <ActivityIndicator size="small" color={ZP_COLORS.blue} />
+              <Text style={styles.waitTxt}>Reading folder files…</Text>
+            </View>
+          )}
         </View>
       </View>
     </Modal>
@@ -88,7 +86,7 @@ export const ScanningOverlay: React.FC<Props> = ({ visible, title = 'Analyzing F
 const styles = StyleSheet.create({
   backdrop: {
     flex: 1,
-    backgroundColor: 'rgba(15, 23, 42, 0.45)',
+    backgroundColor: 'rgba(32, 33, 36, 0.4)',
     justifyContent: 'center',
     alignItems: 'center',
     padding: 24,
@@ -96,52 +94,88 @@ const styles = StyleSheet.create({
   card: {
     width: '100%',
     maxWidth: 320,
-    backgroundColor: '#FFFFFF',
-    borderRadius: 24,
-    padding: 26,
-    alignItems: 'center',
-    elevation: 8,
+    backgroundColor: ZP_COLORS.white,
+    borderRadius: 18,
+    borderWidth: 1,
+    borderColor: ZP_COLORS.border,
+    padding: 20,
   },
-  ring: {
-    width: 64,
-    height: 64,
-    borderRadius: 32,
-    borderWidth: 3,
-    borderColor: '#1A73E8',
-    backgroundColor: '#E8F0FE',
-    justifyContent: 'center',
+  logoRow: {
+    flexDirection: 'row',
     alignItems: 'center',
-    marginBottom: 16,
+    gap: 10,
+    marginBottom: 14,
   },
-  coreDot: {
-    width: 22,
-    height: 22,
-    borderRadius: 11,
-    backgroundColor: '#1A73E8',
+  logo: {
+    width: 28,
+    height: 28,
+    borderRadius: 7,
   },
   title: {
-    color: '#1F2937',
-    fontSize: 17,
+    color: ZP_COLORS.ink,
+    fontSize: 16,
     fontWeight: '700',
-    marginBottom: 6,
+  },
+  scanWait: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    paddingVertical: 6,
+  },
+  waitTxt: {
+    color: ZP_COLORS.inkSecondary,
+    fontSize: 13,
+    fontWeight: '500',
+  },
+  progressBox: {
+    width: '100%',
   },
   stage: {
-    color: '#5F6368',
+    color: ZP_COLORS.ink,
     fontSize: 13,
-    textAlign: 'center',
-    marginBottom: 18,
+    fontWeight: '700',
+    marginBottom: 2,
+  },
+  bytesMeta: {
+    color: ZP_COLORS.inkSecondary,
+    fontSize: 12,
+    fontWeight: '500',
+    marginBottom: 10,
   },
   track: {
-    width: 210,
+    width: '100%',
     height: 6,
     borderRadius: 3,
-    backgroundColor: '#E8F0FE',
+    backgroundColor: ZP_COLORS.blueLight,
     overflow: 'hidden',
   },
-  bar: {
-    width: 100,
+  fillBar: {
     height: 6,
     borderRadius: 3,
-    backgroundColor: '#1A73E8',
+    backgroundColor: ZP_COLORS.blue,
+  },
+  timerRow: {
+    width: '100%',
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    marginTop: 10,
+  },
+  timerTxt: {
+    fontSize: 11,
+    fontWeight: '600',
+    color: ZP_COLORS.inkSecondary,
+  },
+  cancelBtn: {
+    marginTop: 14,
+    alignSelf: 'flex-end',
+    paddingVertical: 7,
+    paddingHorizontal: 14,
+    borderRadius: 8,
+    backgroundColor: ZP_COLORS.surface,
+  },
+  cancelTxt: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: ZP_COLORS.ink,
   },
 });

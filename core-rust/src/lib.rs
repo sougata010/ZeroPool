@@ -334,6 +334,11 @@ pub fn search_optimal_strategies(files: &[(String, Vec<u8>)]) -> Vec<StrategyEst
 const MAX_SINGLE_FILE_SCAN: u64 = 8 * 1024 * 1024;  // 8 MB per-file cap during mobile scan
 const MAX_TOTAL_SCAN_BYTES: u64 = 32 * 1024 * 1024; // 32 MB mobile RAM budget to prevent OOM
 
+pub(crate) fn is_archive_meta_file(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".fbin") || lower.ends_with(".fidx") || lower.ends_with(".fpool")
+}
+
 pub(crate) fn collect_folder_paths(dir: &Path, out: &mut Vec<(String, PathBuf, u64)>, base: &Path) {
     if let Ok(entries) = fs::read_dir(dir) {
         let mut paths: Vec<_> = entries.filter_map(|e| e.ok()).map(|e| e.path()).collect();
@@ -350,7 +355,9 @@ pub(crate) fn collect_folder_paths(dir: &Path, out: &mut Vec<(String, PathBuf, u
             } else if p.is_file() {
                 if let Ok(meta) = fs::metadata(&p) {
                     let rel = p.strip_prefix(base).unwrap_or(&p).to_string_lossy().replace('\\', "/");
-                    out.push((rel, p, meta.len()));
+                    if !is_archive_meta_file(&rel) {
+                        out.push((rel, p, meta.len()));
+                    }
                 }
             }
         }
@@ -501,10 +508,13 @@ pub extern "C" fn filebin_estimate_folder_json(folder_path: *const c_char) -> *m
         let estimates = search_optimal_strategies_streaming(&paths);
 
         let mut json = String::from("{");
+        let total_folder_bytes: u64 = paths.iter().map(|(_, _, sz)| *sz).sum();
         if let Some(best) = estimates.first() {
             json.push_str(&format!(
-                "\"file_count\":{},\"raw_total_bytes\":{},\"optimal_strategy\":\"{}\",\"optimal_bytes\":{},\"optimal_saved_bytes\":{},\"optimal_savings_pct\":{:.2},\"strategies\":[",
+                "\"file_count\":{},\"sampled_bytes\":{},\"total_folder_bytes\":{},\"raw_total_bytes\":{},\"optimal_strategy\":\"{}\",\"optimal_bytes\":{},\"optimal_saved_bytes\":{},\"optimal_savings_pct\":{:.2},\"strategies\":[",
                 paths.len(),
+                best.raw_total_bytes,
+                total_folder_bytes,
                 best.raw_total_bytes,
                 best.name,
                 best.total_bytes,
@@ -524,9 +534,24 @@ pub extern "C" fn filebin_estimate_folder_json(folder_path: *const c_char) -> *m
                     i == 0
                 ));
             }
+            json.push_str("],\"files\":[");
+            for (i, (rel, _, sz)) in paths.iter().take(1000).enumerate() {
+                if i > 0 {
+                    json.push(',');
+                }
+                json.push_str(&format!(
+                    "{{\"name\":\"{}\",\"size\":{}}}",
+                    rel.replace('\\', "\\\\").replace('"', "\\\""),
+                    sz
+                ));
+            }
             json.push_str("]}");
         } else {
-            json.push_str("\"file_count\":0,\"raw_total_bytes\":0,\"optimal_strategy\":\"none\",\"optimal_bytes\":0,\"optimal_saved_bytes\":0,\"optimal_savings_pct\":0,\"strategies\":[]}");
+            json.push_str(&format!(
+                "\"file_count\":{},\"sampled_bytes\":0,\"total_folder_bytes\":{},\"raw_total_bytes\":0,\"optimal_strategy\":\"none\",\"optimal_bytes\":0,\"optimal_saved_bytes\":0,\"optimal_savings_pct\":0,\"strategies\":[],\"files\":[]}}",
+                paths.len(),
+                total_folder_bytes
+            ));
         }
         json
     });
@@ -558,6 +583,37 @@ pub extern "C" fn filebin_drive_add_folder(
         Ok(Ok(s)) => to_c_ptr(s),
         Ok(Err(e)) => to_c_ptr(format!("{{\"error\":\"{}\"}}", e.replace('"', "\\\""))),
         Err(_) => to_c_ptr("{\"error\":\"native add_folder panic recovered\"}".to_string()),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn filebin_drive_add_batch(
+    drive_dir: *const c_char,
+    folder_path: *const c_char,
+    names_newline_sep: *const c_char,
+    universal: bool,
+) -> *mut c_char {
+    let (Some(d), Some(f), Some(n)) = (
+        unsafe { cstr_to_str(drive_dir) },
+        unsafe { cstr_to_str(folder_path) },
+        unsafe { cstr_to_str(names_newline_sep) },
+    ) else {
+        return std::ptr::null_mut();
+    };
+    let d_owned = d.to_string();
+    let f_owned = f.to_string();
+    let rel_names: Vec<String> = n.lines().map(|s| s.to_string()).collect();
+    let res = std::panic::catch_unwind(move || {
+        VirtualDrive::open(&d_owned).and_then(|mut drv| {
+            let added = drv.add_file_list(Path::new(&f_owned), &rel_names, universal)?;
+            let st = drv.stats();
+            Ok(format!("{{\"added\":{},\"savings_pct\":{:.2}}}", added, st.savings_pct))
+        })
+    });
+    match res {
+        Ok(Ok(s)) => to_c_ptr(s),
+        Ok(Err(e)) => to_c_ptr(format!("{{\"error\":\"{}\"}}", e.replace('"', "\\\""))),
+        Err(_) => to_c_ptr("{\"error\":\"native add_batch panic recovered\"}".to_string()),
     }
 }
 

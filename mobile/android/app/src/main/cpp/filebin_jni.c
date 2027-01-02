@@ -4,6 +4,7 @@
 
 extern char* filebin_estimate_folder_json(const char* folder_path);
 extern char* filebin_drive_add_folder(const char* drive_dir, const char* folder_path, bool universal);
+extern char* filebin_drive_add_batch(const char* drive_dir, const char* folder_path, const char* names_newline_sep, bool universal);
 extern char* filebin_drive_stats_json(const char* drive_dir);
 extern char* filebin_drive_list_json(const char* drive_dir);
 extern char* filebin_drive_read_base64(const char* drive_dir, const char* name);
@@ -34,6 +35,18 @@ Java_com_filebin_drive_FileBinNativeModule_nativeAddFolder(JNIEnv* env, jobject 
     char* res = filebin_drive_add_folder(d, f, universal == JNI_TRUE);
     (*env)->ReleaseStringUTFChars(env, driveDir, d);
     (*env)->ReleaseStringUTFChars(env, folderPath, f);
+    return take_rust_str(env, res);
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_filebin_drive_FileBinNativeModule_nativeAddBatch(JNIEnv* env, jobject thiz, jstring driveDir, jstring folderPath, jstring namesText, jboolean universal) {
+    const char* d = (*env)->GetStringUTFChars(env, driveDir, NULL);
+    const char* f = (*env)->GetStringUTFChars(env, folderPath, NULL);
+    const char* n = (*env)->GetStringUTFChars(env, namesText, NULL);
+    char* res = filebin_drive_add_batch(d, f, n, universal == JNI_TRUE);
+    (*env)->ReleaseStringUTFChars(env, driveDir, d);
+    (*env)->ReleaseStringUTFChars(env, folderPath, f);
+    (*env)->ReleaseStringUTFChars(env, namesText, n);
     return take_rust_str(env, res);
 }
 

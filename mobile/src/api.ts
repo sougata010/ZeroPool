@@ -27,14 +27,22 @@ export interface StrategyEstimate {
   is_optimal: boolean;
 }
 
+export interface ScannedFileEntry {
+  name: string;
+  size: number;
+}
+
 export interface OptimizeResult {
   raw_total_bytes: number;
+  sampled_bytes?: number;
+  total_folder_bytes?: number;
   file_count: number;
   optimal_strategy: string;
   optimal_bytes: number;
   optimal_saved_bytes: number;
   optimal_savings_pct: number;
   strategies: StrategyEstimate[];
+  files?: ScannedFileEntry[];
 }
 
 export interface NativeStatus {
@@ -138,6 +146,19 @@ export class DriveClient {
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || 'Add folder failed');
     return data;
+  }
+
+  async addFileBatch(
+    folder: string,
+    names: string[],
+    universal = true
+  ): Promise<{ added: number; savings_pct: number; error?: string }> {
+    if (NativeFileBin) {
+      const parsed = JSON.parse(await NativeFileBin.addBatchJson(folder, names.join('\n'), universal));
+      if (parsed.error) throw new Error(parsed.error);
+      return parsed;
+    }
+    return this.addFolder(folder, universal);
   }
 
   async readFile(name: string): Promise<{ name: string; size: number; preview: string }> {

@@ -15,7 +15,25 @@ const DRIVE_INDEX_FILE: &str = "page_table.fidx";
 const FIDX_MAGIC: &[u8; 4] = b"RFX2";
 
 pub const CODEC_RAW: u8 = 0;
+pub const CODEC_ZLIB: u8 = 1;
 pub const CODEC_LZMA: u8 = 2;
+
+fn is_likely_incompressible(data: &[u8]) -> bool {
+    if data.len() < 4096 {
+        return false;
+    }
+    let sample = &data[..2048];
+    let mut seen = [0u16; 256];
+    let mut distinct = 0usize;
+    for &b in sample {
+        if seen[b as usize] == 0 {
+            distinct += 1;
+        }
+        seen[b as usize] += 1;
+    }
+    // Nearly uniform byte distribution across all 256 values -> high entropy (video/jpg/encrypted)
+    distinct >= 250 && seen.iter().all(|&c| c <= 24)
+}
 
 #[derive(Clone, Debug)]
 pub struct SegmentEntry {
@@ -153,7 +171,9 @@ impl VirtualDrive {
             return Err("invalid page_table.fidx magic".to_string());
         }
         let buf = if raw_file.len() > 4 && raw_file[4] == 1 {
-            zlib_decompress(&raw_file[5..]).ok_or_else(|| "failed to decompress fidx".to_string())?
+            zlib_decompress(&raw_file[5..]).unwrap_or_else(|| raw_file[4..].to_vec())
+        } else if raw_file.len() > 4 && raw_file[4] == 0 {
+            raw_file[5..].to_vec()
         } else {
             raw_file[4..].to_vec()
         };
@@ -251,7 +271,7 @@ impl VirtualDrive {
                 encode_uvarint(sid, &mut out);
             }
         }
-        let mut final_file = Vec::with_capacity(out.len());
+        let mut final_file = Vec::with_capacity(out.len() + 1);
         final_file.extend_from_slice(FIDX_MAGIC);
         let body = &out[4..];
         if let Some(comp) = zlib_compress(body, 9) {
@@ -261,27 +281,45 @@ impl VirtualDrive {
                 return fs::write(&self.index_path, &final_file).map_err(|e| e.to_string());
             }
         }
-        fs::write(&self.index_path, &out).map_err(|e| e.to_string())
+        final_file.push(0);
+        final_file.extend_from_slice(body);
+        fs::write(&self.index_path, &final_file).map_err(|e| e.to_string())
     }
 
     fn build_matcher(&self, pool_bytes: &[u8]) -> (UnionPool, HashMap<(usize, usize), usize>) {
         let mut pool = UnionPool::new(8, 16);
         let mut span_to_seg = HashMap::new();
         let all_raw = self.segments.values().filter(|s| s.refcount > 0).all(|s| s.codec == CODEC_RAW);
+        // Index up to the most recent 24 MB of segments so batch appends stay O(1) instead of O(N^2)
+        const MAX_MATCHER_ARENA: usize = 24 * 1024 * 1024;
         if all_raw {
-            pool.arena = pool_bytes.to_vec();
+            let start_off = pool_bytes.len().saturating_sub(MAX_MATCHER_ARENA);
+            pool.arena = pool_bytes[start_off..].to_vec();
             for seg in self.segments.values() {
-                if seg.refcount > 0 {
-                    span_to_seg.insert((seg.offset, seg.length), seg.seg_id);
-                    pool.index_existing_range(seg.offset, seg.length);
+                if seg.refcount > 0 && seg.offset >= start_off {
+                    let adj_off = seg.offset - start_off;
+                    span_to_seg.insert((adj_off, seg.length), seg.seg_id);
+                    pool.index_existing_range(adj_off, seg.length);
                 }
             }
         } else {
-            for seg in self.segments.values() {
-                if seg.refcount > 0 && seg.offset + seg.length <= pool_bytes.len() {
+            let live_segs: Vec<&SegmentEntry> = self.segments.values().filter(|s| s.refcount > 0).collect();
+            let mut chosen = Vec::new();
+            let mut approx = 0usize;
+            for &seg in live_segs.iter().rev() {
+                if approx + seg.length > MAX_MATCHER_ARENA {
+                    break;
+                }
+                approx += seg.length;
+                chosen.push(seg);
+            }
+            for seg in chosen.into_iter().rev() {
+                if seg.offset + seg.length <= pool_bytes.len() {
                     let slice = &pool_bytes[seg.offset..seg.offset + seg.length];
                     let raw = if seg.codec == CODEC_LZMA {
                         lzma_decompress_bytes(slice).unwrap_or_else(|| slice.to_vec())
+                    } else if seg.codec == CODEC_ZLIB {
+                        zlib_decompress(slice).unwrap_or_else(|| slice.to_vec())
                     } else {
                         slice.to_vec()
                     };
@@ -325,7 +363,7 @@ impl VirtualDrive {
             let (phys_off, phys_len, codec) = if universal {
                 if let Some(ref mut pend) = pending_pool {
                     let raw_slice = &pool.arena[s.offset..s.offset + s.length];
-                    if raw_slice.len() >= 128 && raw_slice.len() <= 8 * 1024 * 1024 {
+                    if raw_slice.len() >= 128 && raw_slice.len() <= 8 * 1024 * 1024 && !is_likely_incompressible(raw_slice) {
                         if let Some(comp) = lzma_compress_bytes(raw_slice) {
                             if comp.len() < raw_slice.len() {
                                 let off = base_pool_off + pend.len();
@@ -403,6 +441,52 @@ impl VirtualDrive {
     pub fn add_folder<P: AsRef<Path>>(&mut self, folder: P, universal: bool) -> Result<usize, String> {
         let mut raw_files = Vec::new();
         crate::collect_folder_files(folder.as_ref(), folder.as_ref(), &mut raw_files);
+        let filtered: Vec<(String, Vec<u8>)> = raw_files
+            .into_iter()
+            .filter(|(name, data)| {
+                self.files
+                    .get(name)
+                    .map(|existing| existing.original_size != data.len())
+                    .unwrap_or(true)
+            })
+            .collect();
+        self.add_raw_entries(filtered, universal)
+    }
+
+    pub fn add_file_list(
+        &mut self,
+        base_dir: &Path,
+        rel_names: &[String],
+        universal: bool,
+    ) -> Result<usize, String> {
+        let mut raw_files = Vec::new();
+        for rel in rel_names {
+            let trimmed = rel.trim();
+            if trimmed.is_empty() || crate::is_archive_meta_file(trimmed) {
+                continue;
+            }
+            let full_path = base_dir.join(trimmed.replace('/', std::path::MAIN_SEPARATOR_STR));
+            if let Ok(meta) = fs::metadata(&full_path) {
+                if !meta.is_file() {
+                    continue;
+                }
+                if let Some(existing) = self.files.get(trimmed) {
+                    if existing.original_size == meta.len() as usize {
+                        continue;
+                    }
+                }
+                if let Ok(bytes) = fs::read(&full_path) {
+                    raw_files.push((trimmed.to_string(), bytes));
+                }
+            }
+        }
+        self.add_raw_entries(raw_files, universal)
+    }
+
+    fn add_raw_entries(&mut self, raw_files: Vec<(String, Vec<u8>)>, universal: bool) -> Result<usize, String> {
+        if raw_files.is_empty() {
+            return Ok(0);
+        }
         let clustered = cluster_files_by_similarity(raw_files);
         for (name, _) in &clustered {
             if self.files.contains_key(name) {
@@ -453,6 +537,9 @@ impl VirtualDrive {
             f.read_exact(&mut chunk).map_err(|e| e.to_string())?;
             if seg.codec == CODEC_LZMA {
                 let dec = lzma_decompress_bytes(&chunk).ok_or_else(|| "lzma decompress failed".to_string())?;
+                out.extend_from_slice(&dec);
+            } else if seg.codec == CODEC_ZLIB {
+                let dec = zlib_decompress(&chunk).ok_or_else(|| "zlib decompress failed".to_string())?;
                 out.extend_from_slice(&dec);
             } else {
                 out.extend_from_slice(&chunk);
