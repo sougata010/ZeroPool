@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# File-Bin archives & test outputs
+*.fbin
+*.fidx
+restored_*/
+
+# Rust
+core-rust/target/
+
+# React Native / Expo / Android build artifacts
+mobile/node_modules/
+mobile/.expo/
+mobile/android/.gradle/
+mobile/android/app/build/
+mobile/android/app/.cxx/
+mobile/android/build/
+mobile/android/local.properties
+*.apk
+*.aab
+*.so
+*.a

@@ -6,14 +6,16 @@
 
 pub mod bcj;
 pub mod drive;
+pub mod unwrap;
 
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::fs;
 use std::os::raw::c_char;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub use drive::{DriveStats, VirtualDrive};
+use unwrap::{lzma_compress_bytes, unwrap_by_content, zlib_compress};
 
 const MAX_BUCKET: usize = 12;
 
@@ -261,29 +263,53 @@ impl UnionPool {
 /// Evaluate candidate strategies on a set of files and return sorted estimates.
 pub fn search_optimal_strategies(files: &[(String, Vec<u8>)]) -> Vec<StrategyEstimate> {
     let raw_total: usize = files.iter().map(|(_, d)| d.len()).sum();
+    let unwrapped: Vec<(String, Vec<u8>, usize)> = files
+        .iter()
+        .map(|(n, d)| {
+            let (_, exp, meta) = unwrap_by_content(n, d);
+            (n.clone(), exp, meta.len())
+        })
+        .collect();
+
     let configs = [
-        ("zero_decode_fine", 8usize, 8usize),
-        ("zero_decode_balanced", 12usize, 16usize),
-        ("zero_decode_coarse", 16usize, 64usize),
+        ("zero_decode_fine", 8usize, 8usize, true, false),
+        ("zero_decode_balanced", 12usize, 16usize, true, false),
+        ("zero_decode_coarse", 16usize, 64usize, false, false),
+        ("solid_deflate_union", 8usize, 16usize, true, true),
     ];
 
     let mut results = Vec::with_capacity(configs.len());
-    for (label, win, mm) in configs {
+    for (label, win, mm, use_unwrap, comp_pool) in configs {
         let mut pool = UnionPool::new(win, mm);
         let mut map_buf = Vec::new();
-        for (name, data) in files {
-            let recipe = pool.add_file(name, data);
+        for (idx, (name, data)) in files.iter().enumerate() {
+            let (target_bytes, meta_len) = if use_unwrap {
+                (&unwrapped[idx].1, unwrapped[idx].2)
+            } else {
+                (data, 0usize)
+            };
+            let recipe = pool.add_file(name, target_bytes);
             encode_uvarint(recipe.name.len(), &mut map_buf);
             map_buf.extend_from_slice(recipe.name.as_bytes());
-            encode_uvarint(recipe.original_size, &mut map_buf);
+            encode_uvarint(data.len(), &mut map_buf);
+            encode_uvarint(meta_len, &mut map_buf);
             encode_uvarint(recipe.spans.len(), &mut map_buf);
             for s in &recipe.spans {
                 encode_uvarint(s.offset, &mut map_buf);
                 encode_uvarint(s.length, &mut map_buf);
             }
         }
-        let pool_len = pool.arena.len();
-        let map_len = 14 + map_buf.len();
+        let pool_len = if comp_pool && !pool.arena.is_empty() {
+            zlib_compress(&pool.arena, 9)
+                .map(|c| c.len().min(pool.arena.len()))
+                .unwrap_or(pool.arena.len())
+        } else {
+            pool.arena.len()
+        };
+        let comp_map_len = zlib_compress(&map_buf, 9)
+            .map(|c| c.len().min(map_buf.len()))
+            .unwrap_or(map_buf.len());
+        let map_len = 14 + comp_map_len;
         let total = pool_len + map_len;
         let saved = raw_total.saturating_sub(total);
         let pct = if raw_total == 0 {
@@ -305,21 +331,132 @@ pub fn search_optimal_strategies(files: &[(String, Vec<u8>)]) -> Vec<StrategyEst
     results
 }
 
-pub(crate) fn collect_folder_files(dir: &Path, base: &Path, out: &mut Vec<(String, Vec<u8>)>) {
+const MAX_SINGLE_FILE_SCAN: u64 = 8 * 1024 * 1024;  // 8 MB per-file cap during mobile scan
+const MAX_TOTAL_SCAN_BYTES: u64 = 32 * 1024 * 1024; // 32 MB mobile RAM budget to prevent OOM
+
+pub(crate) fn collect_folder_paths(dir: &Path, out: &mut Vec<(String, PathBuf, u64)>, base: &Path) {
     if let Ok(entries) = fs::read_dir(dir) {
         let mut paths: Vec<_> = entries.filter_map(|e| e.ok()).map(|e| e.path()).collect();
         paths.sort();
         for p in paths {
             if p.is_dir() {
-                collect_folder_files(&p, base, out);
+                // Skip hidden/system folders like .thumbnails or Android/data
+                if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
+                    if fname.starts_with('.') || fname == "Android" {
+                        continue;
+                    }
+                }
+                collect_folder_paths(&p, out, base);
             } else if p.is_file() {
-                if let Ok(bytes) = fs::read(&p) {
+                if let Ok(meta) = fs::metadata(&p) {
                     let rel = p.strip_prefix(base).unwrap_or(&p).to_string_lossy().replace('\\', "/");
-                    out.push((rel, bytes));
+                    out.push((rel, p, meta.len()));
                 }
             }
         }
     }
+}
+
+pub(crate) fn collect_folder_files(dir: &Path, base: &Path, out: &mut Vec<(String, Vec<u8>)>) {
+    let mut paths = Vec::new();
+    collect_folder_paths(dir, &mut paths, base);
+    let mut budget = 0u64;
+    for (rel, p, sz) in paths {
+        if sz > MAX_SINGLE_FILE_SCAN || budget + sz > MAX_TOTAL_SCAN_BYTES {
+            continue;
+        }
+        if let Ok(bytes) = fs::read(&p) {
+            budget += bytes.len() as u64;
+            out.push((rel, bytes));
+        }
+    }
+}
+
+/// Streaming, OOM-safe strategy estimator that reads one file at a time.
+pub fn search_optimal_strategies_streaming(paths: &[(String, PathBuf, u64)]) -> Vec<StrategyEstimate> {
+    let mut raw_total = 0usize;
+    let mut pool_fine = UnionPool::new(8, 16);
+    let mut map_fine = Vec::new();
+    let mut pool_coarse = UnionPool::new(16, 64);
+    let mut map_coarse = Vec::new();
+
+    let mut budget = 0u64;
+    for (name, path, sz) in paths {
+        if *sz > MAX_SINGLE_FILE_SCAN || budget + *sz > MAX_TOTAL_SCAN_BYTES {
+            continue;
+        }
+        let Ok(data) = fs::read(path) else {
+            continue;
+        };
+        budget += data.len() as u64;
+        raw_total += data.len();
+
+        let (_, exp, meta) = unwrap_by_content(name, &data);
+        let r_fine = pool_fine.add_file(name, &exp);
+        encode_uvarint(r_fine.name.len(), &mut map_fine);
+        map_fine.extend_from_slice(r_fine.name.as_bytes());
+        encode_uvarint(data.len(), &mut map_fine);
+        encode_uvarint(meta.len(), &mut map_fine);
+        encode_uvarint(r_fine.spans.len(), &mut map_fine);
+        for s in &r_fine.spans {
+            encode_uvarint(s.offset, &mut map_fine);
+            encode_uvarint(s.length, &mut map_fine);
+        }
+
+        let r_coarse = pool_coarse.add_file(name, &data);
+        encode_uvarint(r_coarse.name.len(), &mut map_coarse);
+        map_coarse.extend_from_slice(r_coarse.name.as_bytes());
+        encode_uvarint(data.len(), &mut map_coarse);
+        encode_uvarint(r_coarse.spans.len(), &mut map_coarse);
+        for s in &r_coarse.spans {
+            encode_uvarint(s.offset, &mut map_coarse);
+            encode_uvarint(s.length, &mut map_coarse);
+        }
+        // `data` and `exp` are dropped here at end of loop iteration -> minimal RAM!
+    }
+
+    let fine_map_len = 14 + zlib_compress(&map_fine, 6).map(|c| c.len().min(map_fine.len())).unwrap_or(map_fine.len());
+    let coarse_map_len = 14 + zlib_compress(&map_coarse, 6).map(|c| c.len().min(map_coarse.len())).unwrap_or(map_coarse.len());
+
+    let fine_total = pool_fine.arena.len() + fine_map_len;
+    let coarse_total = pool_coarse.arena.len() + coarse_map_len;
+    let solid_pool_len = if pool_fine.arena.len() <= 16 * 1024 * 1024 {
+        lzma_compress_bytes(&pool_fine.arena)
+            .map(|c| c.len().min(pool_fine.arena.len()))
+            .unwrap_or(pool_fine.arena.len())
+    } else {
+        zlib_compress(&pool_fine.arena, 6)
+            .map(|c| c.len().min(pool_fine.arena.len()))
+            .unwrap_or(pool_fine.arena.len())
+    };
+    let solid_total = solid_pool_len + fine_map_len;
+
+    let mut results = vec![
+        ("zero_decode_unwrap", pool_fine.arena.len(), fine_map_len, fine_total),
+        ("zero_decode_fast", pool_coarse.arena.len(), coarse_map_len, coarse_total),
+        ("solid_lzma_union", solid_pool_len, fine_map_len, solid_total),
+    ]
+    .into_iter()
+    .map(|(name, pool_len, map_len, total)| {
+        let saved = raw_total.saturating_sub(total);
+        let pct = if raw_total == 0 {
+            0.0
+        } else {
+            (1.0 - (total as f64 / raw_total as f64)) * 100.0
+        };
+        StrategyEstimate {
+            name,
+            raw_total_bytes: raw_total,
+            union_pool_bytes: pool_len,
+            mapping_bytes: map_len,
+            total_bytes: total,
+            saved_bytes: saved,
+            savings_pct: pct,
+        }
+    })
+    .collect::<Vec<_>>();
+    results.sort_by_key(|e| e.total_bytes);
+    results
 }
 
 fn b64_encode(data: &[u8]) -> String {
@@ -384,40 +521,47 @@ pub extern "C" fn filebin_estimate_folder_json(folder_path: *const c_char) -> *m
     let Some(folder_str) = (unsafe { cstr_to_str(folder_path) }) else {
         return std::ptr::null_mut();
     };
-    let path = Path::new(folder_str);
-    let mut files = Vec::new();
-    collect_folder_files(path, path, &mut files);
-    let estimates = search_optimal_strategies(&files);
+    let folder_owned = folder_str.to_string();
+    let res = std::panic::catch_unwind(move || {
+        let path = Path::new(&folder_owned);
+        let mut paths = Vec::new();
+        collect_folder_paths(path, &mut paths, path);
+        let estimates = search_optimal_strategies_streaming(&paths);
 
-    let mut json = String::from("{");
-    if let Some(best) = estimates.first() {
-        json.push_str(&format!(
-            "\"file_count\":{},\"raw_total_bytes\":{},\"optimal_strategy\":\"{}\",\"optimal_bytes\":{},\"optimal_saved_bytes\":{},\"optimal_savings_pct\":{:.2},\"strategies\":[",
-            files.len(),
-            best.raw_total_bytes,
-            best.name,
-            best.total_bytes,
-            best.saved_bytes,
-            best.savings_pct
-        ));
-        for (i, est) in estimates.iter().enumerate() {
-            if i > 0 {
-                json.push(',');
-            }
+        let mut json = String::from("{");
+        if let Some(best) = estimates.first() {
             json.push_str(&format!(
-                "{{\"name\":\"{}\",\"archive_bytes\":{},\"saved_bytes\":{},\"savings_pct\":{:.2},\"seconds\":0.01,\"is_optimal\":{}}}",
-                est.name,
-                est.total_bytes,
-                est.saved_bytes,
-                est.savings_pct,
-                i == 0
+                "\"file_count\":{},\"raw_total_bytes\":{},\"optimal_strategy\":\"{}\",\"optimal_bytes\":{},\"optimal_saved_bytes\":{},\"optimal_savings_pct\":{:.2},\"strategies\":[",
+                paths.len(),
+                best.raw_total_bytes,
+                best.name,
+                best.total_bytes,
+                best.saved_bytes,
+                best.savings_pct
             ));
+            for (i, est) in estimates.iter().enumerate() {
+                if i > 0 {
+                    json.push(',');
+                }
+                json.push_str(&format!(
+                    "{{\"name\":\"{}\",\"archive_bytes\":{},\"saved_bytes\":{},\"savings_pct\":{:.2},\"seconds\":0.01,\"is_optimal\":{}}}",
+                    est.name,
+                    est.total_bytes,
+                    est.saved_bytes,
+                    est.savings_pct,
+                    i == 0
+                ));
+            }
+            json.push_str("]}");
+        } else {
+            json.push_str("\"file_count\":0,\"raw_total_bytes\":0,\"optimal_strategy\":\"none\",\"optimal_bytes\":0,\"optimal_saved_bytes\":0,\"optimal_savings_pct\":0,\"strategies\":[]}");
         }
-        json.push_str("]}");
-    } else {
-        json.push_str("\"file_count\":0,\"strategies\":[]}");
+        json
+    });
+    match res {
+        Ok(json) => to_c_ptr(json),
+        Err(_) => to_c_ptr("{\"error\":\"native scan panic recovered\"}".to_string()),
     }
-    to_c_ptr(json)
 }
 
 #[no_mangle]

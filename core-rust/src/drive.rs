@@ -5,7 +5,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use crate::bcj::{rewrap_binary_bcj, unwrap_binary_bcj, WRAP_BINARY_BCJ, WRAP_RAW};
+use crate::unwrap::{rewrap_by_mode, unwrap_by_content, zlib_compress, zlib_decompress};
 use crate::{decode_uvarint, encode_uvarint, hash_window, UnionPool};
 
 const DRIVE_DATA_FILE: &str = "pool.bin";
@@ -142,11 +142,16 @@ impl VirtualDrive {
     }
 
     fn load(&mut self) -> Result<(), String> {
-        let buf = fs::read(&self.index_path).map_err(|e| e.to_string())?;
-        if buf.len() < 4 || &buf[0..4] != FIDX_MAGIC {
+        let raw_file = fs::read(&self.index_path).map_err(|e| e.to_string())?;
+        if raw_file.len() < 4 || &raw_file[0..4] != FIDX_MAGIC {
             return Err("invalid page_table.fidx magic".to_string());
         }
-        let mut pos = 4usize;
+        let buf = if raw_file.len() > 4 && raw_file[4] == 1 {
+            zlib_decompress(&raw_file[5..]).ok_or_else(|| "failed to decompress fidx".to_string())?
+        } else {
+            raw_file[4..].to_vec()
+        };
+        let mut pos = 0usize;
         self.next_seg_id = decode_uvarint(&buf, &mut pos)?;
         let seg_count = decode_uvarint(&buf, &mut pos)?;
         self.segments.clear();
@@ -236,6 +241,16 @@ impl VirtualDrive {
                 encode_uvarint(sid, &mut out);
             }
         }
+        let mut final_file = Vec::with_capacity(out.len());
+        final_file.extend_from_slice(FIDX_MAGIC);
+        let body = &out[4..];
+        if let Some(comp) = zlib_compress(body, 9) {
+            if comp.len() < body.len() {
+                final_file.push(1);
+                final_file.extend_from_slice(&comp);
+                return fs::write(&self.index_path, &final_file).map_err(|e| e.to_string());
+            }
+        }
         fs::write(&self.index_path, &out).map_err(|e| e.to_string())
     }
 
@@ -259,11 +274,7 @@ impl VirtualDrive {
         pool: &mut UnionPool,
         span_to_seg: &mut HashMap<(usize, usize), usize>,
     ) {
-        let (wrap_mode, exposed, wrap_meta) = if data.starts_with(b"MZ") || data.starts_with(b"\x7fELF") {
-            unwrap_binary_bcj(data)
-        } else {
-            (WRAP_RAW, data.to_vec(), Vec::new())
-        };
+        let (wrap_mode, exposed, wrap_meta) = unwrap_by_content(name, data);
 
         let recipe = pool.add_file(name, &exposed);
         let mut seg_ids = Vec::with_capacity(recipe.spans.len());
@@ -366,11 +377,7 @@ impl VirtualDrive {
             f.read_exact(&mut chunk).map_err(|e| e.to_string())?;
             out.extend_from_slice(&chunk);
         }
-        let restored = match entry.wrap_mode {
-            WRAP_RAW => out,
-            WRAP_BINARY_BCJ => rewrap_binary_bcj(&out, &entry.wrap_meta).map_err(|e| e.to_string())?,
-            other => return Err(format!("unsupported wrap_mode: {other}")),
-        };
+        let restored = rewrap_by_mode(entry.wrap_mode, &out, &entry.wrap_meta).map_err(|e| e.to_string())?;
         if restored.len() != entry.original_size || fnv1a_64(&restored) != entry.digest {
             return Err("integrity check failed".to_string());
         }
